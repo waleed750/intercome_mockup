@@ -329,6 +329,12 @@ static snd_pcm_t *try_pcm(const char *device, snd_pcm_stream_t dir, unsigned cha
         snd_pcm_close(pcm);
         return NULL;
     }
+    /* snd_pcm_set_params() leaves the start threshold at one whole buffer, so
+     * a capture stream read one 20 ms period at a time never starts by itself:
+     * the first read waits 10 s and fails with EIO (seen on the ES7202 array,
+     * hw:1,0). Start it explicitly. */
+    if (dir == SND_PCM_STREAM_CAPTURE)
+        snd_pcm_start(pcm);
     return pcm;
 }
 
@@ -381,6 +387,13 @@ static snd_pcm_t *open_pcm(const char *device, snd_pcm_stream_t dir, const char 
 }
 
 /* Recover from an underrun or overrun. Returns false if the device is gone. */
+/* A prepared capture stream must be started again by hand (see try_pcm). */
+static void restart_capture(snd_pcm_t *pcm)
+{
+    if (snd_pcm_stream(pcm) == SND_PCM_STREAM_CAPTURE)
+        snd_pcm_start(pcm);
+}
+
 static bool recover(snd_pcm_t *pcm, int err, const char *what, uint64_t *counter)
 {
     if (err == -EPIPE) {
@@ -389,13 +402,16 @@ static bool recover(snd_pcm_t *pcm, int err, const char *what, uint64_t *counter
          * journal and make the real problem harder to find. The counter is in
          * the stats line. */
         snd_pcm_prepare(pcm);
+        restart_capture(pcm);
         return true;
     }
     if (err == -ESTRPIPE) {
         while ((err = snd_pcm_resume(pcm)) == -EAGAIN)
             usleep(10000);
-        if (err < 0)
+        if (err < 0) {
             snd_pcm_prepare(pcm);
+            restart_capture(pcm);
+        }
         return true;
     }
     LOG_ERR("audio: %s failed unrecoverably: %s", what, snd_strerror(err));
