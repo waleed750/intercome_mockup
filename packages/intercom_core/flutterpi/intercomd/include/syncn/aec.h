@@ -112,6 +112,10 @@ void syncn_aec_play(syncn_aec *aec, const int16_t *far, size_t samples);
 /* The microphone frame, cleaned in place. */
 void syncn_aec_capture(syncn_aec *aec, int16_t *near_end, size_t samples);
 
+/* Same-clock capture reference: bypasses the software delay ring. */
+void syncn_aec_capture_with_ref(syncn_aec *aec, int16_t *near_end,
+                                const int16_t *reference, size_t samples);
+
 /* Rough estimate of how much echo remains, 0.0 (clean) to 1.0. Used to decide
  * whether the half-duplex gate needs to come back on in `auto` duplex mode. */
 float syncn_aec_residual(const syncn_aec *aec);

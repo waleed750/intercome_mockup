@@ -336,6 +336,9 @@ static void audio_start(syncn_call *c)
     ac.aec_delay_ms     = c->cfg.aec_delay_ms;
     ac.duplex           = syncn_duplex_from_name(c->cfg.duplex_mode);
     ac.capture_channels = c->cfg.capture_channels;
+    ac.mic_channels = c->cfg.mic_channels[0] ? c->cfg.mic_channels : NULL;
+    ac.ref_channels = c->cfg.ref_channels;
+    ac.aec_reference = c->cfg.aec_reference;
     ac.capture_channel  = c->cfg.capture_channel;
     ac.highpass_hz      = c->cfg.highpass_hz;
     ac.mic_gain_db      = c->cfg.mic_gain_db;

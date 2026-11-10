@@ -50,6 +50,8 @@ struct syncn_audio {
 
     /* Capture is opened in stereo wherever the device allows it, so that the
      * live channel can be chosen rather than averaged with a dead one. */
+    unsigned mic_mask, ref_mask;
+    bool hardware_reference;
     unsigned        capture_channels;
     unsigned        playback_channels;
     syncn_chanpick *chanpick;
@@ -208,6 +210,7 @@ void syncn_audio_config_defaults(syncn_audio_config *cfg)
     cfg->aec_delay_ms     = 80;   /* four 20 ms periods of ALSA buffering */
     cfg->capture_channels = 1;
     cfg->capture_channel  = "auto";
+    cfg->aec_reference    = "software";
     cfg->highpass_hz      = 250;  /* below the telephony band G.711 carries */
     cfg->lowpass_hz       = 3400; /* and above it */
     cfg->downlink_highpass_hz = 250;
@@ -436,7 +439,8 @@ static void *audio_thread(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &deadline);
 
     int16_t near_pcm[FRAME_SAMPLES];
-    int16_t capture_buf[FRAME_SAMPLES * 2];  /* stereo, when the device gives it */
+    int16_t reference[FRAME_SAMPLES] = {0};
+    int16_t capture_buf[FRAME_SAMPLES * 8];  /* stereo, when the device gives it */
     int16_t far_pcm[FRAME_SAMPLES];
     int16_t play_buf[FRAME_SAMPLES * 2];  /* interleaved, when opened stereo */
     uint8_t downlink[SYNCN_AUDIO_FRAME_BYTES];
@@ -450,27 +454,33 @@ static void *audio_thread(void *arg)
         /* The canceller must know about these too. Priming the speaker without
          * priming the reference starts the call with the two streams already
          * offset by the priming depth. */
-        syncn_aec_play(a->aec, silence_pcm, FRAME_SAMPLES);
+        if (!a->hardware_reference) syncn_aec_play(a->aec, silence_pcm, FRAME_SAMPLES);
     }
 
     while (atomic_load_explicit(&a->running, memory_order_relaxed)) {
 
         /* ---- capture paces the loop: this blocks for one 20 ms period ---- */
-        int16_t *const raw = (a->capture_channels == 2) ? capture_buf : near_pcm;
+        int16_t *const raw = capture_buf;
         snd_pcm_sframes_t n = snd_pcm_readi(a->capture, raw, FRAME_SAMPLES);
         if (n < 0) {
             if (!recover(a->capture, (int)n, "capture", &a->xruns_cap))
                 break;
             memset(near_pcm, 0, sizeof near_pcm);
+            memset(reference, 0, sizeof reference);
         } else {
             if (n < FRAME_SAMPLES) {
                 const size_t missing = (size_t)(FRAME_SAMPLES - n) * a->capture_channels;
                 memset(raw + (size_t)n * a->capture_channels, 0, missing * sizeof *raw);
             }
-            if (a->capture_channels == 2)
+            syncn_capture_split(capture_buf, FRAME_SAMPLES, a->capture_channels,
+                                a->mic_mask, a->ref_mask, near_pcm, reference);
+            if (a->chanpick)
                 syncn_chanpick_run(a->chanpick, capture_buf, FRAME_SAMPLES, near_pcm);
             a->captured++;
         }
+
+        if (a->hardware_reference)
+            syncn_aec_capture_with_ref(a->aec, near_pcm, reference, FRAME_SAMPLES);
 
         struct timespec t_busy;
         clock_gettime(CLOCK_MONOTONIC, &t_busy);
@@ -617,7 +627,7 @@ static void *audio_thread(void *arg)
             a->speaker_muted++;
 
         /* ---- cancellation: reference first, then the microphone ---------- */
-        syncn_aec_play(a->aec, far_pcm, FRAME_SAMPLES);
+        if (!a->hardware_reference) syncn_aec_play(a->aec, far_pcm, FRAME_SAMPLES);
 
         /* The speaker is mono, but the device may be open in stereo to match
          * capture. Duplicating rather than leaving a channel silent keeps the
@@ -696,7 +706,8 @@ static void *audio_thread(void *arg)
         a->mic_dbfs = a->mic_dbfs * 0.9f
                     + syncn_rms_dbfs(near_pcm, FRAME_SAMPLES) * 0.1f;
 
-        syncn_aec_capture(a->aec, near_pcm, FRAME_SAMPLES);
+        if (!a->hardware_reference)
+            syncn_aec_capture(a->aec, near_pcm, FRAME_SAMPLES);
         if (a->dn_up)
             syncn_denoise_run(a->dn_up, near_pcm, FRAME_SAMPLES);
 
@@ -1013,64 +1024,52 @@ syncn_audio *syncn_audio_start(const syncn_audio_config *cfg,
         return NULL;
     }
 
-    /*
-     * Capture and playback are opened with the SAME channel count, and the
-     * configuration is proven before it is trusted.
-     *
-     * Two things learned on the panel. Opening a stereo device as mono makes
-     * ALSA average the channels, and this panel's microphone is wired to the
-     * left only — the right reads -66 dBFS — so that average throws away 6 dB
-     * of speech before anything else touches it. Stereo capture is how that is
-     * avoided.
-     *
-     * But capture and playback on the RK809 are two halves of one codec sharing
-     * an I2S configuration, not independent devices. Opening capture stereo and
-     * playback mono is accepted at open time and then fails on the first read,
-     * ten seconds later, with EIO. Separate arecord and aplay processes do not
-     * show this because they go through ALSA's plug and dmix layers, which hide
-     * the constraint; one process talking to the hardware does not.
-     *
-     * So: matched stereo first for the microphone's sake, matched mono as the
-     * fallback, and a real read attempted before either is accepted. A silent
-     * call is the worst possible failure here, and it is not one the daemon
-     * should be able to reach by guessing.
-     */
-    /*
-     * Mono, on both directions, unless explicitly configured otherwise.
-     *
-     * The microphone on this panel is wired to the left channel only, and
-     * opening the device as mono makes ALSA average it with a dead right
-     * channel. That was assumed to be the problem and is not: averaging with a
-     * SILENT channel halves the amplitude and adds no noise, so it costs 6 dB
-     * of level and nothing at all in signal-to-noise. A gain constant recovers
-     * it exactly.
-     *
-     * Capturing in stereo to avoid that 6 dB does not work here. Capture and
-     * playback on the RK809 are two halves of one codec sharing an I2S
-     * configuration, and a stereo open inside one process fails on the first
-     * read with EIO even when both directions match — while separate arecord
-     * and aplay processes succeed, because ALSA's plug and dmix layers hide the
-     * constraint.
-     *
-     * So: mono, and mic_gain_db carries the 6 dB. The setting exists for panels
-     * whose codec does support it.
-     */
-    const unsigned ch = (a->cfg.capture_channels == 2) ? 2u : 1u;
-
-    a->capture  = open_pcm(a->cfg.capture_device,  SND_PCM_STREAM_CAPTURE,  "capture", ch);
-    a->playback = open_pcm(a->cfg.playback_device, SND_PCM_STREAM_PLAYBACK, "playback", ch);
+    /* Preserve matched stereo on the old codec; multichannel capture uses
+     * the separate microphone array and mono playback. */
+    unsigned ch = a->cfg.capture_channels;
+    if (ch < 1 || ch > 8) {
+        LOG_WARN("audio: invalid capture_channels=%u; using 1", ch);
+        ch = 1;
+    }
+    const unsigned playback_ch = ch == 2 ? 2 : 1;
+    a->mic_mask = syncn_channel_mask(a->cfg.mic_channels, ch, true);
+    a->ref_mask = syncn_channel_mask(a->cfg.ref_channels, ch, false);
+    a->hardware_reference = a->cfg.aec_reference &&
+                            !strcmp(a->cfg.aec_reference, "hardware");
+    if (a->hardware_reference && !a->ref_mask) {
+        LOG_ERR("audio: hardware AEC requires valid ref_channels");
+        syncn_audio_stop(a);
+        return NULL;
+    }
+    if (a->cfg.aec_reference && strcmp(a->cfg.aec_reference, "hardware") &&
+        strcmp(a->cfg.aec_reference, "software"))
+        LOG_WARN("aec: invalid reference '%s'; using software", a->cfg.aec_reference);
+    LOG_INFO("aec: reference=%s", a->hardware_reference ? "hardware" : "software");
+    char capture_device[256];
+    const char *device = a->cfg.capture_device;
+    if (!strncmp(device, "hw:", 3)) {
+        snprintf(capture_device, sizeof capture_device, "plug%s", device);
+        device = capture_device;
+    }
+    /* A hardware reference must come from this device, never another card. */
+    a->capture = a->hardware_reference
+               ? try_pcm(device, SND_PCM_STREAM_CAPTURE, ch)
+               : open_pcm(device, SND_PCM_STREAM_CAPTURE, "capture", ch);
+    if (!a->capture && a->hardware_reference)
+        LOG_ERR("audio: hardware reference capture device '%s' could not open", device);
+    a->playback = open_pcm(a->cfg.playback_device, SND_PCM_STREAM_PLAYBACK, "playback", playback_ch);
     if (!a->capture || !a->playback) {
         syncn_audio_stop(a);
         return NULL;
     }
     a->capture_channels  = ch;
-    a->playback_channels = ch;
+    a->playback_channels = playback_ch;
     if (!a->capture || !a->playback) {
         syncn_audio_stop(a);
         return NULL;
     }
 
-    if (a->capture_channels == 2) {
+    if (a->capture_channels == 2 && !a->cfg.mic_channels && !a->hardware_reference) {
         a->chanpick = syncn_chanpick_create(
             syncn_channel_mode_from_name(a->cfg.capture_channel));
         LOG_INFO("audio: capture channel selection = %s",
@@ -1119,7 +1118,7 @@ syncn_audio *syncn_audio_start(const syncn_audio_config *cfg,
         if (a->cfg.aec_noise_suppress_db < 0)
             tune.noise_suppress_db = a->cfg.aec_noise_suppress_db;
         a->aec = syncn_aec_create_tuned(a->cfg.aec, RATE, FRAME_SAMPLES, a->cfg.aec_tail_ms,
-                                        a->cfg.aec_delay_ms, &tune);
+                                        a->hardware_reference ? 0 : a->cfg.aec_delay_ms, &tune);
     }
 
     {

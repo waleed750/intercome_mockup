@@ -12,6 +12,8 @@
 
 #include "syncn/dsp.h"
 #include "syncn/alaw.h"
+#include "syncn/config.h"
+#include <unistd.h>
 
 #include <math.h>
 #include <stdlib.h>
@@ -30,6 +32,60 @@ static void fill(int16_t *f, int16_t v) { for (int i = 0; i < N; i++) f[i] = v; 
 
 void suite_gate(void)
 {
+    SUITE("capture: config defaults and hardware reference keys");
+    {
+        syncn_config cfg;
+        syncn_config_defaults(&cfg);
+        CHECK_EQ_INT(cfg.capture_channels, 1);
+        CHECK(strcmp(cfg.aec_reference, "software") == 0);
+        CHECK_EQ_INT(cfg.mic_channels[0], 0); /* legacy stereo selector */
+        CHECK_EQ_INT(cfg.ref_channels[0], 0);
+        char path[] = "/tmp/syncn-capture-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            FILE *file = fdopen(fd, "w");
+            CHECK(file != NULL);
+            if (file) {
+                fputs("[audio]\ncapture_channels=8\nmic_channels=1,2,3,4\n"
+                      "ref_channels=5,6\naec_reference=hardware\nduplex_mode=half\n", file);
+                fclose(file);
+                CHECK(syncn_config_load(&cfg, path));
+                CHECK_EQ_INT(cfg.capture_channels, 8);
+                CHECK(strcmp(cfg.mic_channels, "1,2,3,4") == 0);
+                CHECK(strcmp(cfg.ref_channels, "5,6") == 0);
+                CHECK(strcmp(cfg.aec_reference, "hardware") == 0);
+                CHECK(strcmp(cfg.duplex_mode, "half") == 0);
+            } else close(fd);
+            unlink(path);
+        }
+    }
+    SUITE("capture: one-based lists, averaging and safe fallbacks");
+    {
+        unsigned mic = syncn_channel_mask("1,2,3,4", 8, true);
+        unsigned ref = syncn_channel_mask("5,6", 8, false);
+        CHECK_EQ_INT(mic, 15);
+        CHECK_EQ_INT(ref, 48);
+        int16_t frame[16] = {100,200,300,400,1000,2000,30000,-30000,
+                            -100,-200,-300,-400,-1000,-2000,30000,-30000};
+        int16_t near_end[2], reference[2];
+        syncn_capture_split(frame, 2, 8, mic, ref, near_end, reference);
+        CHECK_EQ_INT(near_end[0], 250);
+        CHECK_EQ_INT(near_end[1], -250);
+        CHECK_EQ_INT(reference[0], 1500);
+        CHECK_EQ_INT(reference[1], -1500);
+        const char *invalid[] = {"", "0", "9", "1,", "1,1", "2x", "-1"};
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++)
+            CHECK_EQ_INT(syncn_channel_mask(invalid[i], 8, true), 1);
+        CHECK_EQ_INT(syncn_channel_mask("2", 1, false), 0);
+        CHECK_EQ_INT(syncn_channel_mask("", 8, false), 0);
+        int16_t mono[N], copy[N], zeros[N];
+        for (int i = 0; i < N; i++) mono[i] = (int16_t)(i * 401 - 32000);
+        syncn_capture_split(mono, N, 1, syncn_channel_mask(NULL, 1, true), 0, copy, zeros);
+        CHECK(memcmp(mono, copy, sizeof mono) == 0);
+        for (int i = 0; i < N; i++) CHECK_EQ_INT(zeros[i], 0);
+    }
+
     SUITE("gate: quiet far end never closes it");
     {
         syncn_gate g;

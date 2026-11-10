@@ -147,6 +147,7 @@ add_executable(syncn_tests
     tests/test_framepool.c
     tests/test_limiter.c
     tests/test_gate.c
+    src/core/config.c
     tests/test_video_proto.c
     tests/test_ringer.c
 )
@@ -195,6 +196,7 @@ add_test(NAME video COMMAND syncn_video_tests)
 if(SPEEXDSP_FOUND)
     add_executable(syncn_aec_tests
         tests/aec_main.c
+        src/audio/dsp.c
         tests/test_return.c
         tests/test_denoise.c
         src/audio/aec.c

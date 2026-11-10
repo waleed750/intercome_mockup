@@ -277,14 +277,18 @@ static const int16_t *delayed_reference(const syncn_aec *a)
     return a->ref_ring + idx * (size_t)a->frame_samples;
 }
 
-void syncn_aec_capture(syncn_aec *a, int16_t *near_end, size_t samples)
+static void capture_reference(syncn_aec *a, int16_t *near_end,
+                              const int16_t *reference, size_t samples)
 {
-    if (!a || !near_end)
+    if (!a || !near_end || samples != (size_t)a->frame_samples)
         return;
+#ifndef SYNCN_HAVE_SPEEXDSP
+    (void)reference;
+#endif
 
 #ifdef SYNCN_HAVE_SPEEXDSP
     if (a->backend == SYNCN_AEC_SPEEX && a->echo) {
-        const int16_t *reference = delayed_reference(a);
+
 
         /* The synchronous call takes both signals together, so there is no
          * internal queue to fall out of step. Cancellation writes to a separate
@@ -311,6 +315,19 @@ void syncn_aec_capture(syncn_aec *a, int16_t *near_end, size_t samples)
 
     const double e = frame_energy(near_end, samples);
     a->residual_energy = a->residual_energy * 0.9 + e * 0.1;
+}
+
+void syncn_aec_capture(syncn_aec *a, int16_t *near_end, size_t samples)
+{
+    capture_reference(a, near_end, a ? delayed_reference(a) : NULL, samples);
+}
+
+void syncn_aec_capture_with_ref(syncn_aec *a, int16_t *near_end,
+                                const int16_t *reference, size_t samples)
+{
+    if (!a || !reference || samples != (size_t)a->frame_samples) return;
+    a->far_energy = a->far_energy * 0.9 + frame_energy(reference, samples) * 0.1;
+    capture_reference(a, near_end, reference, samples);
 }
 
 float syncn_aec_last_cancel_db(const syncn_aec *a)

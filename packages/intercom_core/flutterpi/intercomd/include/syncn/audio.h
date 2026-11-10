@@ -53,7 +53,10 @@ typedef struct {
     int               aec_tail_ms;      /* 0 -> 200                   */
     int               aec_delay_ms;     /* 0 -> 80, the playback latency */
     syncn_duplex_mode duplex;
-    int               capture_channels;   /* 1 (default) or 2           */
+    int capture_channels; /* 1..8 */
+    const char *mic_channels; /* NULL preserves legacy stereo selection */
+    const char *ref_channels;
+    const char *aec_reference; /* software (default) | hardware */
     const char       *capture_channel;   /* auto | left | right | mix  */
     int               highpass_hz;       /* microphone; 0 disables; 250 shipped */
     /* The telephony band, both ways. Hiss lives in the top octave and speech

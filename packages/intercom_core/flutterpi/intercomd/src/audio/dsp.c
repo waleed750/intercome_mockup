@@ -1,4 +1,5 @@
 #include "syncn/dsp.h"
+#include "syncn/util.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -411,4 +412,45 @@ bool syncn_noise_gate_run(syncn_gate *g, double own_energy, int16_t *frame, size
         }
     }
     return gate_apply(g, frame, count);
+}
+
+unsigned syncn_channel_mask(const char *list, unsigned channels, bool microphone)
+{
+    unsigned mask = 0;
+    const char *s = list;
+    if (!s || !*s) {
+        if (!microphone) return 0;
+        if (!s) return 1;
+        goto invalid;
+    }
+    while (*s) {
+        while (*s == ' ') s++;
+        if (*s < '1' || *s > '8') goto invalid;
+        unsigned ch = (unsigned)(*s++ - '0');
+        if (ch > channels || (mask & (1u << (ch - 1)))) goto invalid;
+        mask |= 1u << (ch - 1);
+        while (*s == ' ') s++;
+        if (!*s) return mask;
+        if (*s++ != ',' || !*s) goto invalid;
+    }
+invalid:
+    LOG_WARN("audio: invalid %s_channels '%s' for %u channels; using %s",
+             microphone ? "mic" : "ref", list ? list : "", channels,
+             microphone ? "channel 1" : "no reference");
+    return microphone ? 1u : 0u;
+}
+
+void syncn_capture_split(const int16_t *input, size_t samples, unsigned channels,
+                         unsigned mic_mask, unsigned ref_mask,
+                         int16_t *near_end, int16_t *reference)
+{
+    for (size_t i = 0; i < samples; i++) {
+        int mic = 0, ref = 0, nm = 0, nr = 0;
+        for (unsigned c = 0; c < channels; c++) {
+            if (mic_mask & (1u << c)) { mic += input[i * channels + c]; nm++; }
+            if (ref_mask & (1u << c)) { ref += input[i * channels + c]; nr++; }
+        }
+        near_end[i] = nm ? mic / nm : input[i * channels];
+        reference[i] = nr ? ref / nr : 0;
+    }
 }

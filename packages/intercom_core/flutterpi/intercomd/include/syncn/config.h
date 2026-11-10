@@ -76,7 +76,10 @@ typedef struct {
     /* The ring on an incoming call: on by default, level trim in dB. */
     bool  ring;
     float ring_gain_db;
-    int  capture_channels;
+    int  capture_channels; /* 1..8 */
+    char mic_channels[32];
+    char ref_channels[32];
+    char aec_reference[32];
     char capture_channel[32];
     int  highpass_hz;
     int  mic_gain_db;

@@ -237,6 +237,12 @@ bool syncn_noise_gate_run(syncn_gate *g, double own_energy, int16_t *frame, size
  * Returns -100.0 for digital silence. */
 float syncn_rms_dbfs(const int16_t *samples, size_t count);
 
+/* Parse 1-based channel lists. Invalid lists return the safe fallback mask. */
+unsigned syncn_channel_mask(const char *list, unsigned channels, bool microphone);
+void syncn_capture_split(const int16_t *input, size_t samples, unsigned channels,
+                         unsigned mic_mask, unsigned ref_mask,
+                         int16_t *near_end, int16_t *reference);
+
 #ifdef __cplusplus
 }
 #endif

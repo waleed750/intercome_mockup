@@ -84,3 +84,39 @@ reachable). The reference daemon is described by its own authors as
 hardware-verified against a real door station; this port's *packaging and
 Dart wiring* around it is new and unverified. See the handback report for the
 specific list.
+
+### Hardware echo reference
+
+The daemon's `[audio]` configuration supports `capture_channels = 1..8`.
+Playback remains mono for multichannel arrays; legacy stereo capture keeps
+stereo playback. `mic_channels` and `ref_channels` are comma-separated,
+1-based channel lists, averaged independently to mono. Microphone selection
+falls back to channel 1 on an invalid list; invalid references become empty,
+with a warning. With no new keys, mono samples pass unchanged and the existing
+`capture_channel` stereo selector remains in use. An explicit `mic_channels`
+list overrides that selector.
+
+`aec_reference = software` is the default and retains the playback reference
+and `aec_delay_ms`. `aec_reference = hardware` takes its reference from the
+same capture frame, bypasses that delay, and requires a valid nonempty
+`ref_channels` list. Capture failure stops the call rather than selecting an
+unrelated device. Raw `hw:` capture names use ALSA `plughw:` to resample at the
+device rate into the daemon's 8 kHz stream before channel extraction.
+Cancellation runs before microphone gain, filtering and noise gating.
+
+For the Smatek T10P array:
+
+```ini
+[audio]
+capture_device = hw:1,0
+playback_device = plughw:0,0
+capture_channels = 8
+mic_channels = 1,2,3,4
+ref_channels = 5,6
+aec_reference = hardware
+duplex_mode = half
+```
+
+Keep `half` until tested at the door. Selecting `full` removes the far-end
+activity gate from the uplink; AEC and the existing noise processing remain.
+`auto` starts full and retains the residual-echo fallback to half duplex.

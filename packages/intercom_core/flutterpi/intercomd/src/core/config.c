@@ -34,6 +34,7 @@ void syncn_config_defaults(syncn_config *cfg)
     copy(cfg->aec,             sizeof cfg->aec,             "speex");
     copy(cfg->capture_channel, sizeof cfg->capture_channel, "auto");
     cfg->capture_channels = 1;
+    copy(cfg->aec_reference, sizeof cfg->aec_reference, "software");
     cfg->highpass_hz = 250;
     cfg->lowpass_hz  = 3400;
     cfg->downlink_highpass_hz = 250;
@@ -157,6 +158,9 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
         else if (MATCH("audio", "aec_tail_ms"))      cfg->aec_tail_ms      = atoi(val);
         else if (MATCH("audio", "aec_delay_ms"))     cfg->aec_delay_ms     = atoi(val);
         else if (MATCH("audio", "capture_channel"))  copy(cfg->capture_channel, sizeof cfg->capture_channel, val);
+        else if (MATCH("audio", "mic_channels")) copy(cfg->mic_channels, sizeof cfg->mic_channels, *val ? val : "invalid");
+        else if (MATCH("audio", "ref_channels")) copy(cfg->ref_channels, sizeof cfg->ref_channels, val);
+        else if (MATCH("audio", "aec_reference")) copy(cfg->aec_reference, sizeof cfg->aec_reference, val);
         else if (MATCH("audio", "capture_channels")) cfg->capture_channels = atoi(val);
         else if (MATCH("audio", "highpass_hz"))      cfg->highpass_hz      = atoi(val);
         else if (MATCH("audio", "jitter_target_ms")) cfg->jitter_target_ms = atoi(val);
