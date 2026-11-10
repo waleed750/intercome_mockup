@@ -98,6 +98,13 @@ typedef struct {
      * above the floor and it can. */
     bool              aec_denoise;
     int               aec_noise_suppress_db;  /* negative; -10 shipped */
+    /* Speex residual echo suppression on the microphone canceller, negative
+     * dB; 0 keeps the built-in -15 / -10. */
+    int               aec_echo_suppress_db;
+    int               aec_echo_suppress_active_db;
+    int               webrtc_ns_level;
+    bool              webrtc_agc;
+    float             webrtc_gain_db;
 
     /* Which denoiser, both ways. rnnoise replaces the two speex denoisers
      * above and in the return canceller; speex keeps them; off is neither.

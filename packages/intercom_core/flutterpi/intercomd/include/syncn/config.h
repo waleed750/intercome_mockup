@@ -61,6 +61,11 @@ typedef struct {
     /* Speex denoiser on the microphone, and how much it may take. */
     bool  aec_denoise;
     int   aec_noise_suppress_db;
+    int   aec_echo_suppress_db;         /* residual echo, panel talker silent; -15 default */
+    int   aec_echo_suppress_active_db;  /* residual echo, panel talker active; -10 default */
+    int   webrtc_ns_level;   /* aec = webrtc: noise suppression 0 off..4; 1 default */
+    bool  webrtc_agc;        /* aec = webrtc: AGC2 adaptive gain; on by default    */
+    float webrtc_gain_db;    /* aec = webrtc: AGC2 fixed gain dB; 0 default        */
     /* Which denoiser both ways: rnnoise (shipped), speex, off; and how much
      * of rnnoise's output replaces the input, in percent. */
     char  denoise[16];

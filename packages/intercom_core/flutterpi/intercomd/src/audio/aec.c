@@ -6,6 +6,10 @@
 #include <string.h>
 #include <strings.h>
 
+#ifdef SYNCN_HAVE_WEBRTC_APM
+#include "syncn/aec_webrtc.h"
+#endif
+
 #ifdef SYNCN_HAVE_SPEEXDSP
 #include <speex/speex_echo.h>
 #include <speex/speex_preprocess.h>
@@ -49,6 +53,10 @@ struct syncn_aec {
 #ifdef SYNCN_HAVE_SPEEXDSP
     SpeexEchoState       *echo;
     SpeexPreprocessState *pre;
+#endif
+#ifdef SYNCN_HAVE_WEBRTC_APM
+    syncn_wapm           *wapm;
+    int                   wapm_delay_ms;
 #endif
 };
 
@@ -108,6 +116,9 @@ void syncn_aec_default_tuning(syncn_aec_tuning *out)
     out->noise_suppress_db       = -10;
     out->echo_suppress_db        = -15;
     out->echo_suppress_active_db = -10;
+    out->webrtc_ns_level         = 1;
+    out->webrtc_agc              = true;
+    out->webrtc_gain_db          = 0.0f;
 }
 
 syncn_aec *syncn_aec_create(syncn_aec_backend want, int rate, int frame_samples,
@@ -146,9 +157,29 @@ syncn_aec *syncn_aec_create_tuned(syncn_aec_backend want, int rate,
     }
 
     if (want == SYNCN_AEC_WEBRTC) {
+#ifdef SYNCN_HAVE_WEBRTC_APM
+        syncn_wapm_config wc = {
+            .ns_level      = tune.webrtc_ns_level,
+            .agc_adaptive  = tune.webrtc_agc,
+            .fixed_gain_db = tune.webrtc_gain_db,
+            .high_pass     = false,   /* the daemon high-passes the mic itself */
+        };
+        a->wapm = syncn_wapm_create(rate, &wc);
+        if (a->wapm) {
+            a->backend       = SYNCN_AEC_WEBRTC;
+            a->wapm_delay_ms = delay_ms > 0 ? delay_ms : 0;
+            LOG_INFO("aec: webrtc AEC3, %d Hz, noise suppression %d (0 off..4), "
+                     "AGC2 adaptive %s, fixed gain %.1f dB, delay hint %d ms",
+                     rate, wc.ns_level, wc.agc_adaptive ? "on" : "off",
+                     (double)wc.fixed_gain_db, a->wapm_delay_ms);
+            return a;
+        }
+        LOG_WARN("aec: webrtc audio processing failed to start; falling back to speex");
+#else
         /* Deliberately not silently downgraded without saying so — the whole
          * point of choosing webrtc is that speex was not good enough. */
-        LOG_WARN("aec: webrtc backend is not implemented yet; falling back to speex");
+        LOG_WARN("aec: built without webrtc audio processing; falling back to speex");
+#endif
         want = SYNCN_AEC_SPEEX;
     }
 
@@ -220,6 +251,9 @@ void syncn_aec_destroy(syncn_aec *a)
 {
     if (!a)
         return;
+#ifdef SYNCN_HAVE_WEBRTC_APM
+    syncn_wapm_destroy(a->wapm);
+#endif
 #ifdef SYNCN_HAVE_SPEEXDSP
     if (a->pre)
         speex_preprocess_state_destroy(a->pre);
@@ -282,8 +316,25 @@ static void capture_reference(syncn_aec *a, int16_t *near_end,
 {
     if (!a || !near_end || samples != (size_t)a->frame_samples)
         return;
-#ifndef SYNCN_HAVE_SPEEXDSP
+#if !defined(SYNCN_HAVE_SPEEXDSP) && !defined(SYNCN_HAVE_WEBRTC_APM)
     (void)reference;
+#endif
+
+#ifdef SYNCN_HAVE_WEBRTC_APM
+    if (a->backend == SYNCN_AEC_WEBRTC && a->wapm) {
+        const double before = frame_energy(near_end, samples);
+        if (reference)
+            (void)syncn_wapm_render(a->wapm, reference, samples);
+        if (!syncn_wapm_capture(a->wapm, near_end, samples, a->wapm_delay_ms)) {
+            static bool warned;
+            if (!warned) { LOG_WARN("aec: webrtc capture processing failed"); warned = true; }
+        }
+        const double after = frame_energy(near_end, samples);
+        const double floor = 32768.0 * 32768.0 * 1e-6;
+        a->cancel_db = before > floor
+                     ? (float)(10.0 * log10(before / (after + 1e-9)))
+                     : 0.0f;
+    }
 #endif
 
 #ifdef SYNCN_HAVE_SPEEXDSP

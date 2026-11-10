@@ -89,6 +89,10 @@ typedef struct {
     int  noise_suppress_db;     /* only with denoise           */
     int  echo_suppress_db;      /* residual, far end quiet     */
     int  echo_suppress_active_db;  /* residual, far end active */
+    /* aec = webrtc only (AEC3 + AGC2 + noise suppression). */
+    int   webrtc_ns_level;         /* 0 off .. 4 very high      */
+    bool  webrtc_agc;              /* AGC2 adaptive digital     */
+    float webrtc_gain_db;          /* AGC2 fixed digital gain   */
 } syncn_aec_tuning;
 
 /* The defaults, filled in for you. Start here and change one thing at a time. */

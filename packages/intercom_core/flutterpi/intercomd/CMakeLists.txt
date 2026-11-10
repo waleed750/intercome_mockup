@@ -92,6 +92,18 @@ if(ALSA_FOUND)
     endif()
 
     target_sources(syncn-intercomd PRIVATE src/audio/denoise.c)
+    # aec = webrtc: WebRTC AEC3 + AGC2 + noise suppression (optional).
+    pkg_check_modules(WEBRTC_APM IMPORTED_TARGET webrtc-audio-processing-1)
+    if(WEBRTC_APM_FOUND)
+        enable_language(CXX)
+        set(CMAKE_CXX_STANDARD 17)
+        target_sources(syncn-intercomd PRIVATE src/audio/aec_webrtc.cpp)
+        set_source_files_properties(src/audio/aec_webrtc.cpp PROPERTIES
+            COMPILE_OPTIONS "-Wno-pedantic;-Wno-unused-parameter")
+        target_link_libraries(syncn-intercomd PRIVATE PkgConfig::WEBRTC_APM)
+        target_compile_definitions(syncn-intercomd PRIVATE SYNCN_HAVE_WEBRTC_APM)
+        message(STATUS "echo cancellation: webrtc-audio-processing ${WEBRTC_APM_VERSION} available (aec = webrtc)")
+    endif()
     if(SPEEXDSP_FOUND)
         target_link_libraries(syncn-intercomd PRIVATE PkgConfig::SPEEXDSP syncn_rnnoise)
         target_compile_definitions(syncn-intercomd PRIVATE SYNCN_HAVE_SPEEXDSP SYNCN_HAVE_RNNOISE)

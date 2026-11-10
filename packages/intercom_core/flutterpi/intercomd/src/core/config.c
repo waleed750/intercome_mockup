@@ -64,6 +64,11 @@ void syncn_config_defaults(syncn_config *cfg)
     cfg->denoise_wet        = 100;
     cfg->aec_denoise        = true;
     cfg->aec_noise_suppress_db = -18;
+    cfg->aec_echo_suppress_db        = -15;
+    cfg->aec_echo_suppress_active_db = -10;
+    cfg->webrtc_ns_level = 1;
+    cfg->webrtc_agc      = true;
+    cfg->webrtc_gain_db  = 0.0f;
     cfg->return_cancel      = true;
     cfg->return_tail_ms     = 600;
     cfg->return_noise_suppress_db = -15;
@@ -191,6 +196,27 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
         else if (MATCH("audio", "denoise_wet"))        cfg->denoise_wet        = atoi(val);
         else if (MATCH("audio", "aec_denoise"))        cfg->aec_denoise        = parse_bool(val);
         else if (MATCH("audio", "aec_noise_suppress_db")) cfg->aec_noise_suppress_db = atoi(val);
+        else if (MATCH("audio", "webrtc_ns_level")) {
+            const int v = atoi(val);
+            if (v < 0 || v > 4) LOG_WARN("config: webrtc_ns_level = %s out of range (0..4); keeping %d", val, cfg->webrtc_ns_level);
+            else cfg->webrtc_ns_level = v;
+        }
+        else if (MATCH("audio", "webrtc_agc"))     cfg->webrtc_agc = parse_bool(val);
+        else if (MATCH("audio", "webrtc_gain_db")) {
+            const float v = (float)atof(val);
+            if (v < 0.0f || v > 50.0f) LOG_WARN("config: webrtc_gain_db = %s out of range (0..50); keeping %.1f", val, (double)cfg->webrtc_gain_db);
+            else cfg->webrtc_gain_db = v;
+        }
+        else if (MATCH("audio", "aec_echo_suppress_db") ||
+                 MATCH("audio", "aec_echo_suppress_active_db")) {
+            const int v = atoi(val);
+            const bool active = !strcmp(key, "aec_echo_suppress_active_db");
+            if (v < -60 || v >= 0)
+                LOG_WARN("config: %s = %s out of range (-60..-1); keeping %d",
+                         key, val, active ? cfg->aec_echo_suppress_active_db : cfg->aec_echo_suppress_db);
+            else if (active) cfg->aec_echo_suppress_active_db = v;
+            else             cfg->aec_echo_suppress_db        = v;
+        }
         else if (MATCH("audio", "return_cancel"))      cfg->return_cancel      = parse_bool(val);
         else if (MATCH("audio", "return_tail_ms"))     cfg->return_tail_ms     = atoi(val);
         else if (MATCH("audio", "return_noise_suppress_db")) cfg->return_noise_suppress_db = atoi(val);

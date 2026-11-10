@@ -419,6 +419,11 @@ static void audio_start(syncn_call *c)
     ac.denoise_wet        = (float)c->cfg.denoise_wet / 100.0f;
     ac.aec_denoise        = c->cfg.aec_denoise;
     ac.aec_noise_suppress_db = c->cfg.aec_noise_suppress_db;
+    ac.aec_echo_suppress_db        = c->cfg.aec_echo_suppress_db;
+    ac.aec_echo_suppress_active_db = c->cfg.aec_echo_suppress_active_db;
+    ac.webrtc_ns_level = c->cfg.webrtc_ns_level;
+    ac.webrtc_agc      = c->cfg.webrtc_agc;
+    ac.webrtc_gain_db  = c->cfg.webrtc_gain_db;
     ac.return_cancel      = c->cfg.return_cancel;
     ac.return_tail_ms     = c->cfg.return_tail_ms;
     ac.return_noise_suppress_db = c->cfg.return_noise_suppress_db;

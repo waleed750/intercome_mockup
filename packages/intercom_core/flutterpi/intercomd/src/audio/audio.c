@@ -224,6 +224,9 @@ void syncn_audio_config_defaults(syncn_audio_config *cfg)
     cfg->denoise_wet      = 1.0f;
     cfg->aec_denoise      = true;
     cfg->aec_noise_suppress_db = -18;
+    cfg->webrtc_ns_level  = 1;
+    cfg->webrtc_agc       = true;
+    cfg->webrtc_gain_db   = 0.0f;
     cfg->return_cancel    = true;
     cfg->return_tail_ms   = 600;
     cfg->return_noise_suppress_db = -15;
@@ -1133,6 +1136,13 @@ syncn_audio *syncn_audio_start(const syncn_audio_config *cfg,
         tune.denoise = speex_denoise;
         if (a->cfg.aec_noise_suppress_db < 0)
             tune.noise_suppress_db = a->cfg.aec_noise_suppress_db;
+        if (a->cfg.aec_echo_suppress_db < 0)
+            tune.echo_suppress_db = a->cfg.aec_echo_suppress_db;
+        if (a->cfg.aec_echo_suppress_active_db < 0)
+            tune.echo_suppress_active_db = a->cfg.aec_echo_suppress_active_db;
+        tune.webrtc_ns_level = a->cfg.webrtc_ns_level;
+        tune.webrtc_agc      = a->cfg.webrtc_agc;
+        tune.webrtc_gain_db  = a->cfg.webrtc_gain_db;
         a->aec = syncn_aec_create_tuned(a->cfg.aec, RATE, FRAME_SAMPLES, a->cfg.aec_tail_ms,
                                         a->hardware_reference ? 0 : a->cfg.aec_delay_ms, &tune);
     }
@@ -1170,7 +1180,12 @@ syncn_audio *syncn_audio_start(const syncn_audio_config *cfg,
         a->ret_aec = take_kept_return(tail, &tune);
         const bool kept = a->ret_aec != NULL;
         if (!a->ret_aec)
-            a->ret_aec = syncn_aec_create_tuned(a->cfg.aec, RATE, FRAME_SAMPLES, tail, 0, &tune);
+            /* The return canceller stays on speex with aec = webrtc: its echo
+             * gate reads the linear filter's cancellation, which AEC3 (with
+             * its own suppression and gain) does not report the same way. */
+            a->ret_aec = syncn_aec_create_tuned(a->cfg.aec == SYNCN_AEC_WEBRTC ? SYNCN_AEC_SPEEX
+                                                                            : a->cfg.aec,
+                                                RATE, FRAME_SAMPLES, tail, 0, &tune);
         if (a->ret_aec && syncn_aec_active(a->ret_aec) != SYNCN_AEC_NONE) {
             LOG_INFO("audio: return canceller on the door's stream, %d ms tail%s", tail,
                      kept ? ", kept from the last call" : "");
