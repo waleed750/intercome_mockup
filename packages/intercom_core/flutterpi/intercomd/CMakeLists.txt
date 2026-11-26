@@ -34,6 +34,7 @@ add_library(syncn_protocol STATIC
     src/net/ipc.c
     src/util/util.c
     src/audio/ringer_synth.c
+    src/audio/talkbuf.c
 )
 target_include_directories(syncn_protocol PUBLIC include)
 target_link_libraries(syncn_protocol PUBLIC PkgConfig::CJSON m)
@@ -47,8 +48,11 @@ pkg_check_modules(SPEEXDSP IMPORTED_TARGET speexdsp)
 if(ALSA_FOUND)
     add_executable(syncn-intercomd
         src/main.c
+        src/core/fanout.c
         src/core/call.c
         src/core/config.c
+        src/core/peers.c
+        src/core/peers_state.c
         src/net/net.c
         src/audio/audio.c
         src/audio/aec.c
@@ -135,6 +139,11 @@ enable_testing()
 
 add_executable(syncn_tests
     tests/main.c
+    tests/test_peers.c
+    tests/test_fanout.c
+    src/core/fanout.c
+    src/core/peers.c
+    src/core/peers_state.c
     tests/test_frame.c
     tests/test_alaw.c
     tests/test_command.c
@@ -150,10 +159,14 @@ add_executable(syncn_tests
     src/core/config.c
     tests/test_video_proto.c
     tests/test_ringer.c
+    tests/test_audio_tap.c
+    tests/test_remote_answer.c
+    src/core/call.c
+    src/net/net.c
 )
 target_include_directories(syncn_tests PRIVATE tests)
 target_compile_definitions(syncn_tests PRIVATE _GNU_SOURCE)
-target_link_libraries(syncn_tests PRIVATE syncn_protocol)
+target_link_libraries(syncn_tests PRIVATE syncn_protocol pthread)
 
 if(SYNCN_SANITIZE)
     target_compile_options(syncn_tests PRIVATE -fsanitize=address,undefined -g)
@@ -215,3 +228,17 @@ if(PYTHON3)
              COMMAND ${PYTHON3} ${CMAKE_SOURCE_DIR}/tests/integration/call_flow.py
                      $<TARGET_FILE:door-sim>)
 endif()
+
+# Socket-free peer and fanout tests: no daemon, IPC or fd-passing suites run.
+add_executable(syncn_panel_tests
+    tests/test_fanout.c tests/test_peers.c
+    src/core/fanout.c src/core/peers.c src/core/peers_state.c src/core/config.c
+    src/protocol/frame.c src/protocol/command.c src/util/util.c)
+target_include_directories(syncn_panel_tests PRIVATE include tests)
+target_compile_definitions(syncn_panel_tests PRIVATE _GNU_SOURCE SYNCN_SOCKET_FREE_TEST_MAIN)
+target_link_libraries(syncn_panel_tests PRIVATE PkgConfig::CJSON pthread m)
+if(SYNCN_SANITIZE)
+    target_compile_options(syncn_panel_tests PRIVATE -fsanitize=address,undefined -g)
+    target_link_options(syncn_panel_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME panels_socket_free COMMAND syncn_panel_tests)

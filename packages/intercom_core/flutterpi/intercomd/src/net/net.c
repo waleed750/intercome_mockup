@@ -1,4 +1,5 @@
 #include "syncn/net.h"
+#include "syncn/fanout.h" /* fanout */
 #include "syncn/util.h"
 
 #include <arpa/inet.h>
@@ -469,6 +470,8 @@ void syncn_responder_handle(syncn_responder *r, char *learned_addr, size_t cap)
         if (!syncn_discovery_parse(buf, (size_t)n, &req))
             continue; /* not a request — most likely our own reply echoing back */
 
+        /* fanout: followers must never advertise themselves to the door. */
+        if (syncn_peers_role() == 2) continue;
         r->requests++;
 
         char ip[INET_ADDRSTRLEN] = "?";
@@ -499,4 +502,31 @@ void syncn_responder_handle(syncn_responder *r, char *learned_addr, size_t cap)
             LOG_DBG("   %s", reply);
         }
     }
+}
+
+/* fanout: nonblocking transport; no connect poll or wait on the door path. */
+static int fan_connect(void *u, const char *ip, int port)
+{
+    (void)u;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1 || syncn_set_nonblock(fd) < 0) {
+        close(fd); return -1;
+    }
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0 && errno != EINPROGRESS) {
+        close(fd); return -1;
+    }
+    return fd;
+}
+static ssize_t fan_send(void *u, int fd, const void *p, size_t n)
+{ (void)u; return send(fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT); }
+static ssize_t fan_recv(void *u, int fd, void *p, size_t n)
+{ (void)u; return recv(fd, p, n, MSG_DONTWAIT); }
+static void fan_close(void *u, int fd) { (void)u; close(fd); }
+static uint64_t fan_now(void *u) { (void)u; return syncn_now_ms(); }
+const syncn_fanout_ops_t *syncn_fanout_net_ops(void)
+{
+    static const syncn_fanout_ops_t ops = { fan_connect, fan_send, fan_recv, fan_close, fan_now };
+    return &ops;
 }

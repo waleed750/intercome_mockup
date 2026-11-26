@@ -17,6 +17,7 @@ final class CallUiState {
     this.tcpServerListening = false,
     this.discoveryListening = false,
     this.isIncoming = false,
+    this.answeredRemotely = false,
   });
 
   final CallPhase phase;
@@ -39,6 +40,7 @@ final class CallUiState {
   // fullscreen takeover only for incoming calls, since an outbound call
   // upgraded from the already-visible preview doesn't need one.
   final bool isIncoming;
+  final bool answeredRemotely;
 
   bool get isInCall =>
       phase == CallPhase.connecting || phase == CallPhase.connected;
@@ -60,6 +62,7 @@ final class CallUiState {
     bool? tcpServerListening,
     bool? discoveryListening,
     bool? isIncoming,
+    bool? answeredRemotely,
   }) {
     return CallUiState(
       phase: phase ?? this.phase,
@@ -81,6 +84,7 @@ final class CallUiState {
       tcpServerListening: tcpServerListening ?? this.tcpServerListening,
       discoveryListening: discoveryListening ?? this.discoveryListening,
       isIncoming: isIncoming ?? this.isIncoming,
+      answeredRemotely: answeredRemotely ?? this.answeredRemotely,
     );
   }
 }

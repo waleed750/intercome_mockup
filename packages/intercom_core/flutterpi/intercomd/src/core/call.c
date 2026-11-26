@@ -1,10 +1,14 @@
 #include "syncn/call.h"
+#include "syncn/fanout.h" /* fanout */
 #include "syncn/audio.h"
 #include "syncn/ipc.h"
 #include "syncn/net.h"
 #include "syncn/util.h"
 #include "syncn/video.h"
 #include "syncn/ringer.h"
+#include "syncn/talkbuf.h"
+
+#include <stdatomic.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -31,6 +35,7 @@
  * times, before the ten-second cadence for an unreachable door takes over. */
 #define PREVIEW_RETRY_MS    300
 #define PREVIEW_FAST_RETRIES 6
+enum { OWNER_NONE, OWNER_PANEL, OWNER_REMOTE };
 
 struct syncn_call {
     syncn_config cfg;
@@ -44,9 +49,15 @@ struct syncn_call {
     syncn_responder *responder;
     syncn_ipc *ipc;
     syncn_conn *conn;
+    syncn_fanout *fanout; /* fanout */
+    uint64_t relay_end_due; /* fanout */
+    bool relay_ended; /* fanout: defer teardown until outside parser callbacks */
     syncn_audio *audio;
 
     syncn_call_state state;
+    int owner;
+    atomic_bool remote_exclusive;
+    bool talk_refused_logged;
     bool  running;
     bool  audio_wanted;        /* false for preview   */
     bool  start_talk_sent;
@@ -68,6 +79,14 @@ struct syncn_call {
     /* Per-session, reset on teardown. Cumulative counters across calls make it
      * impossible to tell from a stats line whether the current call is healthy. */
     uint64_t video_frames, video_bytes;
+
+    /* Remote listener and talker (control-socket audio tap). The tap sends the
+     * door's sound out; talk replaces the panel microphone on the way to the
+     * door. talk_active and the buffer are shared with the audio thread. */
+    syncn_talkbuf talk;
+    atomic_bool   talk_active;
+    uint32_t      tap_seq;
+    uint64_t      tap_sent;
 };
 
 static const char *door_address(const syncn_call *c);
@@ -102,14 +121,15 @@ static void publish_state(syncn_call *c)
     snprintf(line, sizeof line,
              "{\"event\":\"state\",\"state\":\"%s\",\"door\":\"%s\","
              "\"muted\":%s,\"audio\":%s,\"video_frames\":%llu,\"preview_auto\":%s,"
-             "\"live_view\":%s}",
+             "\"live_view\":%s,\"answered_by\":\"%s\"}",
              syncn_call_state_name(c->state),
              door ? door : "",
              (c->audio && syncn_audio_muted(c->audio)) ? "true" : "false",
              syncn_audio_running(c->audio) ? "true" : "false",
              (unsigned long long)c->video_frames,
              c->preview_is_auto ? "true" : "false",
-             c->cfg.video_idle_preview ? "true" : "false");
+             c->cfg.video_idle_preview ? "true" : "false",
+             c->owner == OWNER_PANEL ? "panel" : c->owner == OWNER_REMOTE ? "remote" : "");
     syncn_ipc_broadcast(c->ipc, line);
 }
 
@@ -146,8 +166,29 @@ static void set_state(syncn_call *c, syncn_call_state s)
 static void on_uplink_audio(const uint8_t *alaw, size_t len, void *user)
 {
     syncn_call *c = user;
-    if (c->conn)
-        syncn_conn_send(c->conn, SYNCN_CH_AUDIO, alaw, len);
+    if (!c->conn)
+        return;
+    /*
+     * A remote person is talking: their frame goes to the door instead of the
+     * panel microphone. With none ready, silence -- never the panel microphone,
+     * and never nothing, because the door stops sending sound when the uplink
+     * stream stops.
+     */
+    if (atomic_load_explicit(&c->remote_exclusive, memory_order_acquire) || atomic_load_explicit(&c->talk_active, memory_order_acquire)) {
+        uint8_t frame[SYNCN_TALK_FRAME];
+        if (!syncn_talkbuf_pop(&c->talk, frame))
+            memset(frame, 0xD5, sizeof frame);
+        syncn_conn_send(c->conn, SYNCN_CH_AUDIO, frame, sizeof frame);
+        return;
+    }
+    syncn_conn_send(c->conn, SYNCN_CH_AUDIO, alaw, len);
+}
+
+/* The remote microphone is released: stop swapping and forget what was queued. */
+static void talk_stop(syncn_call *c)
+{
+    atomic_store_explicit(&c->talk_active, false, memory_order_release);
+    syncn_talkbuf_request_clear(&c->talk);
 }
 
 /* Build a per-session filename from the configured path, so a later call does
@@ -412,9 +453,15 @@ static void schedule_start_talk(syncn_call *c, bool immediate)
 
 static void teardown(syncn_call *c, const char *why)
 {
-    if (c->state == SYNCN_CALL_IDLE && !c->conn)
+    if (c->state == SYNCN_CALL_IDLE && !c->conn) {
+        c->owner = OWNER_NONE;
+        c->talk_refused_logged = false;
+        atomic_store_explicit(&c->remote_exclusive, false, memory_order_release);
+        syncn_ipc_clear_remote_owner(c->ipc);
         return;
+    }
 
+    syncn_fanout_end(c->fanout); /* fanout */
     LOG_INFO("call: tearing down (%s)", why);
     syncn_ringer_stop();
 
@@ -451,6 +498,12 @@ static void teardown(syncn_call *c, const char *why)
     }
     c->preview_is_auto = false;
 
+    talk_stop(c);
+    c->owner = OWNER_NONE;
+    c->talk_refused_logged = false;
+    atomic_store_explicit(&c->remote_exclusive, false, memory_order_release);
+    syncn_ipc_clear_remote_owner(c->ipc);
+    syncn_ipc_release_talk(c->ipc);
     audio_stop(c);
     c->audio_wanted = false;
     c->next_audio_retry_ms = 0;
@@ -464,6 +517,7 @@ static void teardown(syncn_call *c, const char *why)
         syncn_conn_close(c->conn);
         c->conn = NULL;
     }
+    c->relay_ended = false; c->relay_end_due = 0; /* fanout */
     c->start_talk_sent = false;
     c->audio_failed    = false;
     set_state(c, SYNCN_CALL_IDLE);
@@ -474,7 +528,12 @@ static void teardown(syncn_call *c, const char *why)
 static void cb_control(syncn_inbound_cmd cmd, const char *raw, size_t len, void *user)
 {
     syncn_call *c = user;
-    (void)raw; (void)len;
+    /* fanout: opening controls are copied from the first frame onward. */
+    syncn_fanout_frame(c->fanout, SYNCN_CH_CONTROL, raw, len);
+    if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) > 0) {
+        if (cmd == SYNCN_IN_HANGUP) c->relay_ended = true;
+        return;
+    }
 
     switch (cmd) {
     case SYNCN_IN_CALL:
@@ -506,7 +565,7 @@ static void cb_control(syncn_inbound_cmd cmd, const char *raw, size_t len, void 
 
     case SYNCN_IN_HANGUP:
         LOG_INFO("call: the door hung up");
-        teardown(c, "door hung up");
+        c->relay_ended = true; /* fanout: parser still owns c->conn */
         break;
 
     case SYNCN_IN_UNKNOWN:
@@ -518,13 +577,21 @@ static void cb_control(syncn_inbound_cmd cmd, const char *raw, size_t len, void 
 static void cb_audio(const uint8_t *alaw, size_t len, void *user)
 {
     syncn_call *c = user;
-    if (c->audio)
+    syncn_fanout_frame(c->fanout, SYNCN_CH_AUDIO, alaw, len); /* fanout */
+    if (c->audio && !atomic_load_explicit(&c->remote_exclusive, memory_order_acquire))
         syncn_audio_push_downlink(c->audio, alaw, len);
+    /* The same frame, for remote listeners. Runs on the thread that owns the
+     * control sockets, and does nothing unless someone subscribed. */
+    if (c->owner == OWNER_REMOTE && c->ipc && syncn_ipc_audio_client_count(c->ipc) > 0) {
+        syncn_ipc_broadcast_audio(c->ipc, c->tap_seq++, alaw, len);
+        c->tap_sent++;
+    }
 }
 
 static void cb_video(const uint8_t *nal, size_t len, void *user)
 {
     syncn_call *c = user;
+    syncn_fanout_frame(c->fanout, SYNCN_CH_VIDEO, nal, len); /* fanout */
     c->video_frames++;
     c->video_bytes += len;
 
@@ -558,6 +625,9 @@ static const syncn_conn_callbacks CONN_CB = {
 
 static const char *door_address(const syncn_call *c)
 {
+    /* fanout: effective address follows the elected master in memory. */
+    if (c->cfg.panels_enabled && syncn_peers_role() == 2)
+        return syncn_peers_master_ip();
     if (c->cfg.door_address[0])
         return c->cfg.door_address;
     if (c->learned_door[0])
@@ -624,6 +694,8 @@ void syncn_call_answer(syncn_call *c)
         LOG_WARN("call: nothing is ringing");
         return;
     }
+    if (!syncn_fanout_local_answer(c->fanout)) return; /* fanout */
+    c->owner = OWNER_PANEL;
     /* The ringer holds the speaker. It has to have let go before the audio
      * engine opens the device, and stop() returns only once it has. */
     syncn_ringer_stop();
@@ -635,19 +707,47 @@ void syncn_call_answer(syncn_call *c)
     set_state(c, SYNCN_CALL_CONNECTED);
 }
 
+static void syncn_call_answer_remote(syncn_call *c)
+{
+    if (c->state != SYNCN_CALL_RINGING) {
+        LOG_WARN("call: remote answer refused; nothing is ringing");
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"nothing is ringing\"}");
+        syncn_ipc_clear_remote_owner(c->ipc);
+        return;
+    }
+    if (!syncn_fanout_local_answer(c->fanout)) {
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"another panel answered\"}");
+        syncn_ipc_clear_remote_owner(c->ipc);
+        return;
+    }
+    syncn_ringer_stop();
+    atomic_store_explicit(&c->remote_exclusive, true, memory_order_release);
+    c->owner = OWNER_REMOTE;
+    c->talk_refused_logged = false;
+    c->audio_wanted = true;
+    send_answer_sequence(c);
+    schedule_start_talk(c, false);
+    audio_start(c);
+    LOG_INFO("call: answered remotely; panel speaker and microphone are off");
+    set_state(c, SYNCN_CALL_CONNECTED);
+}
+
 void syncn_call_hangup(syncn_call *c)
 {
+    if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) > 0) return; /* fanout */
     if (c->state == SYNCN_CALL_IDLE) {
         LOG_WARN("call: no call in progress");
         return;
     }
     if (c->conn)
         syncn_conn_send_command(c->conn, SYNCN_OUT_HANGUP);
-    teardown(c, "local hangup");
+    c->relay_ended = true; /* fanout: flush terminal command before close */
+    syncn_fanout_end(c->fanout);
 }
 
 void syncn_call_unlock(syncn_call *c)
 {
+    if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) != 0) return; /* fanout */
     if (c->conn) {
         /* Ride the socket we already have. */
         syncn_conn_send_command(c->conn, SYNCN_OUT_OPEN_DOOR);
@@ -720,6 +820,13 @@ static void ipc_command(const syncn_ipc_message *msg, void *user)
 
     switch (msg->cmd) {
     case SYNCN_IPC_CMD_ANSWER:        syncn_call_answer(c);  break;
+    case SYNCN_IPC_CMD_ANSWER_REMOTE: syncn_call_answer_remote(c); break;
+    case SYNCN_IPC_CMD_REMOTE_GONE:
+        if (c->owner == OWNER_REMOTE) {
+            LOG_INFO("call: remote answerer left, hanging up");
+            syncn_call_hangup(c);
+        }
+        break;
     case SYNCN_IPC_CMD_CALL:          syncn_call_dial(c);    break;
     case SYNCN_IPC_CMD_PREVIEW_START: syncn_call_preview(c); break;
     case SYNCN_IPC_CMD_UNLOCK:        syncn_call_unlock(c);  break;
@@ -752,10 +859,59 @@ static void ipc_command(const syncn_ipc_message *msg, void *user)
         publish_state(c);
         break;
 
+    case SYNCN_IPC_CMD_TALK:
+        if (c->owner != OWNER_REMOTE) {
+            if (!c->talk_refused_logged) {
+                LOG_WARN("call: remote talk refused because the call was answered on the panel");
+                c->talk_refused_logged = true;
+            }
+            syncn_ipc_broadcast(c->ipc, "{\"event\":\"talk\",\"active\":false,\"reason\":\"answered on the panel\"}");
+            break;
+        }
+        if (msg->client_index != syncn_ipc_remote_owner(c->ipc)) break;
+        /* The IPC layer already decided who may talk. Starting also forgets
+         * any frames left over from an earlier talker. */
+        if (msg->flag) {
+            syncn_talkbuf_request_clear(&c->talk);
+            atomic_store_explicit(&c->talk_active, true, memory_order_release);
+            LOG_INFO("call: a remote microphone now speaks to the door");
+            syncn_ipc_broadcast(c->ipc, "{\"event\":\"talk\",\"active\":true}");
+        } else {
+            talk_stop(c);
+            LOG_INFO("call: the panel microphone is back");
+            syncn_ipc_broadcast(c->ipc, "{\"event\":\"talk\",\"active\":false}");
+        }
+        break;
+
+    case SYNCN_IPC_CMD_AUDIO_IN:
+        /* Only the connection that answered remotely may put sound on the
+         * wire, and only while it holds talk. The IPC layer already refuses
+         * other talkers; this is the second check, so a stale talk owner can
+         * never slip the panel microphone in through the back door. */
+        if (atomic_load_explicit(&c->talk_active, memory_order_acquire) &&
+            msg->client_index == syncn_ipc_remote_owner(c->ipc) &&
+            msg->alaw_len == SYNCN_TALK_FRAME)
+            syncn_talkbuf_push(&c->talk, msg->alaw);
+        break;
+
+    case SYNCN_IPC_CMD_SUBSCRIBE_AUDIO:
+    case SYNCN_IPC_CMD_SUBSCRIBE_VIDEO:
+        break; /* handled inside the IPC layer */
+
     case SYNCN_IPC_CMD_UNKNOWN:
     default:
         break;
     }
+}
+
+/* fanout: only the winning endpoint reaches this callback. */
+static bool relay_to_door(void *u, syncn_channel ch, const void *p, size_t n)
+{
+    syncn_call *c = u;
+    bool ok = syncn_conn_send(c->conn, ch, p, n);
+    if (ch == SYNCN_CH_CONTROL && syncn_command_parse(p, n) == SYNCN_IN_HANGUP)
+        c->relay_ended = true;
+    return ok;
 }
 
 /* ------------------------------------------------------------- lifecycle --- */
@@ -812,13 +968,22 @@ syncn_call *syncn_call_create(const syncn_config *cfg)
         LOG_WARN("call: discovery responder unavailable — the door may not find us");
 
     /* Not fatal: with no control socket the daemon still takes calls, it just
-     * has no user interface attached. */
-    c->ipc = syncn_ipc_start(NULL, ipc_command, c);
+     * has no user interface attached. SYNCN_IPC_PATH exists for the test
+     * harnesses, which must not depend on a writable /run; production leaves
+     * it unset and gets the default path. */
+    const char *ipc_path = getenv("SYNCN_IPC_PATH");
+    c->ipc = syncn_ipc_start(ipc_path && *ipc_path ? ipc_path : NULL,
+                             ipc_command, c);
     if (!c->ipc)
         LOG_WARN("call: no control socket — the UI will not be able to connect");
     else
         syncn_ipc_set_disconnect_handler(c->ipc, cb_ui_gone);
 
+    /* fanout: discovery lifecycle stays with the call owner. */
+    if (cfg->panels_enabled) {
+        syncn_peers_start(cfg);
+        c->fanout = syncn_fanout_create(syncn_fanout_net_ops(), NULL, relay_to_door, c);
+    }
     return c;
 }
 
@@ -829,6 +994,8 @@ void syncn_call_destroy(syncn_call *c)
     teardown(c, "shutting down");
     if (c->listen_fd >= 0)
         close(c->listen_fd);
+    syncn_fanout_destroy(c->fanout); /* fanout */
+    if (c->cfg.panels_enabled) syncn_peers_stop(); /* fanout */
     syncn_ipc_stop(c->ipc);
     syncn_responder_stop(c->responder);
     free(c);
@@ -847,6 +1014,30 @@ static void accept_pending(syncn_call *c)
 
         char ip[INET_ADDRSTRLEN] = "?";
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof ip);
+
+        /* fanout: known followers request exclusive preview/call proxying. */
+        syncn_peer_t followers[SYNCN_FANOUT_MAX];
+        int count = c->cfg.panels_enabled ? syncn_peers_followers(followers, SYNCN_FANOUT_MAX) : 0;
+        bool known = false;
+        for (int i = 0; i < count; i++) if (!strcmp(followers[i].ip, ip)) known = true;
+        if (known) {
+            if (!c->conn && !syncn_fanout_active(c->fanout)) {
+                const char *door = door_address(c);
+                int upstream = door ? syncn_fanout_net_ops()->connect(NULL, door, c->cfg.door_port) : -1;
+                if (upstream >= 0) c->conn = syncn_conn_adopt(upstream, door, &CONN_CB, c);
+                if (c->conn && syncn_fanout_preview(c->fanout, fd)) {
+                    set_state(c, SYNCN_CALL_PREVIEW);
+                    continue;
+                }
+                if (c->conn) { syncn_conn_close(c->conn); c->conn = NULL; }
+            }
+            uint8_t busy[256];
+            size_t n = syncn_command_frame(SYNCN_OUT_DEVICE_BUSY, busy, sizeof busy);
+            n += syncn_command_frame(SYNCN_OUT_HANGUP, busy + n, sizeof busy - n);
+            syncn_fanout_net_ops()->send(NULL, fd, busy, n);
+            syncn_fanout_net_ops()->close(NULL, fd);
+            continue;
+        }
 
         if (c->conn && c->state == SYNCN_CALL_PREVIEW) {
             /*
@@ -880,6 +1071,9 @@ static void accept_pending(syncn_call *c)
         char peer_name[64];
         snprintf(peer_name, sizeof peer_name, "%s:%u", ip, (unsigned)ntohs(peer.sin_port));
         c->conn = syncn_conn_adopt(fd, peer_name, &CONN_CB, c);
+        /* fanout: connect asynchronously before reading any opening frames. */
+        if (c->conn && c->fanout && syncn_peers_role() == 1)
+            syncn_fanout_begin(c->fanout, followers, count, c->cfg.listen_port ? c->cfg.listen_port : c->cfg.door_port);
     }
 }
 
@@ -893,8 +1087,9 @@ static void report_stats(syncn_call *c)
     syncn_audio_stats as;
     syncn_audio_get_stats(c->audio, &as);
 
-    LOG_INFO("stats: %s | net in=%llu out=%llu drop=%llu resync=%llu outbox=%u",
+    LOG_INFO("stats: %s owner=%s | net in=%llu out=%llu drop=%llu resync=%llu outbox=%u",
              syncn_call_state_name(c->state),
+             c->owner == OWNER_PANEL ? "panel" : c->owner == OWNER_REMOTE ? "remote" : "none",
              (unsigned long long)ns.frames_in, (unsigned long long)ns.frames_out,
              (unsigned long long)ns.dropped_frames, (unsigned long long)ns.resyncs,
              ns.outbox_depth);
@@ -938,6 +1133,16 @@ static void report_stats(syncn_call *c)
                  (unsigned long long)as.limited_samples,
                  (unsigned long long)as.uplink_ng_frames,
                  (unsigned long long)as.downlink_ng_frames);
+
+    if (c->tap_sent || atomic_load_explicit(&c->talk.pushed, memory_order_relaxed))
+        LOG_INFO("stats: remote audio: to listeners sent=%llu | from talker in=%llu used=%llu "
+                 "silence=%llu overflow=%llu stale=%llu",
+                 (unsigned long long)c->tap_sent,
+                 (unsigned long long)atomic_load_explicit(&c->talk.pushed, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&c->talk.popped, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&c->talk.silence, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&c->talk.overflow, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&c->talk.stale, memory_order_relaxed));
 
     if (c->video_frames)
         LOG_INFO("stats: video %llu NALs, %llu bytes",
@@ -1055,6 +1260,22 @@ void syncn_call_run(syncn_call *c, bool interactive)
             const ssize_t rn = read(0, buf, sizeof buf);
             for (ssize_t i = 0; i < rn; i++)
                 handle_key(c, buf[i]);
+        }
+
+        /* fanout: one bounded I/O pass per follower, then stop the local ring
+         * when a remote endpoint wins without releasing the door connection. */
+        syncn_fanout_tick(c->fanout);
+        if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) > 0 &&
+            c->state == SYNCN_CALL_RINGING) {
+            syncn_ringer_stop(); audio_stop(c); c->audio_wanted = false;
+            set_state(c, SYNCN_CALL_CONNECTED);
+        }
+        if (c->relay_ended) {
+            /* fanout: allow the terminal frame to drain before closing. */
+            if (!c->relay_end_due) c->relay_end_due = syncn_now_ms() + 1000;
+            syncn_conn_stats st; syncn_conn_get_stats(c->conn, &st);
+            if (!st.outbox_depth || syncn_now_ms() >= c->relay_end_due)
+                teardown(c, "remote hangup");
         }
 
         /*

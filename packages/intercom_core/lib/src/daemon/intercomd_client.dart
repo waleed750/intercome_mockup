@@ -211,27 +211,33 @@ class IntercomdState {
     this.phase = IntercomdPhase.offline,
     this.door = '',
     this.muted = false,
+    this.answeredRemotely = false,
   });
 
   final IntercomdPhase phase;
   final String door;
   final bool muted;
+  final bool answeredRemotely;
 
   factory IntercomdState.fromJson(Map<String, dynamic> json) => IntercomdState(
         phase: IntercomdPhase.parse(json['state'] as String?),
         door: (json['door'] as String?) ?? '',
         muted: (json['muted'] as bool?) ?? false,
+        answeredRemotely: json['answered_by'] == 'remote',
       );
 
   IntercomdState copyWith({
     IntercomdPhase? phase,
     String? door,
     bool? muted,
+    bool? answeredRemotely,
     bool offline = false,
   }) =>
       IntercomdState(
         phase: offline ? IntercomdPhase.offline : (phase ?? this.phase),
         door: door ?? this.door,
         muted: muted ?? this.muted,
+        answeredRemotely:
+            offline ? false : (answeredRemotely ?? this.answeredRemotely),
       );
 }

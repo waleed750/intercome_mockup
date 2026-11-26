@@ -4,10 +4,15 @@ int syncn_tests_run = 0;
 int syncn_tests_failed = 0;
 const char *syncn_current_suite = "";
 
+void suite_peers(void);
+void suite_fanout(void);
+
 int main(void)
 {
     printf("SyncN intercom protocol tests\n");
 
+    suite_peers();
+    suite_fanout();
     suite_frame();
     suite_alaw();
     suite_command();
@@ -26,6 +31,8 @@ int main(void)
     suite_gate_active();
     suite_video_proto();
     suite_ringer();
+    suite_audio_tap();
+    suite_remote_answer();
 
     printf("\n%d checks, %d failed\n", syncn_tests_run, syncn_tests_failed);
     return syncn_tests_failed == 0 ? 0 : 1;

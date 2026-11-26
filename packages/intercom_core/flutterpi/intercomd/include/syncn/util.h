@@ -46,6 +46,12 @@ bool syncn_local_ipv4(char *out, size_t cap);
  * serial ("fa72a237a18d"). Returns false if no usable interface was found. */
 bool syncn_local_mac_hex(char *out, size_t cap);
 
+/* Standard base64 (RFC 4648, padded). Encode returns the length written,
+ * not counting the NUL, or 0 when `cap` is too small. Decode returns the
+ * number of bytes, or -1 on bad input or a too-small buffer. */
+size_t syncn_b64_encode(const uint8_t *in, size_t len, char *out, size_t cap);
+int    syncn_b64_decode(const char *in, uint8_t *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

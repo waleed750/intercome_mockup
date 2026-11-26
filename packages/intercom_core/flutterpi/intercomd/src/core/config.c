@@ -77,6 +77,9 @@ void syncn_config_defaults(syncn_config *cfg)
     cfg->video_max_inflight = 4;
     cfg->video_idle_preview = false;
 
+    cfg->panels_port = 8090;
+    copy(cfg->panels_role, sizeof cfg->panels_role, "auto");
+
     copy(cfg->log_level, sizeof cfg->log_level, "info");
 }
 
@@ -144,7 +147,13 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
 
 #define MATCH(sec, k) (strcmp(section, sec) == 0 && strcmp(key, k) == 0)
 
-        if      (MATCH("door",  "address"))          copy(cfg->door_address, sizeof cfg->door_address, val);
+        if (MATCH("panels", "enabled")) cfg->panels_enabled = parse_bool(val);
+        else if (MATCH("panels", "role")) copy(cfg->panels_role, sizeof cfg->panels_role, val);
+        else if (MATCH("panels", "home")) copy(cfg->panels_home, sizeof cfg->panels_home, val);
+        else if (MATCH("panels", "port")) cfg->panels_port = atoi(val);
+        else if (MATCH("panels", "door_vip")) copy(cfg->panels_door_vip, sizeof cfg->panels_door_vip, val);
+        else if (MATCH("panels", "iface")) copy(cfg->panels_iface, sizeof cfg->panels_iface, val);
+        else if      (MATCH("door",  "address"))          copy(cfg->door_address, sizeof cfg->door_address, val);
         else if (MATCH("door",  "port"))             cfg->door_port = atoi(val);
         else if (MATCH("door",  "listen_port"))      cfg->listen_port = atoi(val);
         else if (MATCH("panel", "alias"))            copy(cfg->alias,    sizeof cfg->alias,    val);

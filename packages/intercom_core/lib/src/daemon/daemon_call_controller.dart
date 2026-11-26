@@ -165,6 +165,8 @@ final class DaemonCallController extends ChangeNotifier {
       phase: phase,
       callerLabel: daemon.door.isEmpty ? _state.callerLabel : daemon.door,
       muted: daemon.muted,
+      answeredRemotely:
+          daemon.answeredRemotely && phase == CallPhase.connected,
       transientMessage:
           daemon.phase == IntercomdPhase.offline ? 'Intercom offline' : null,
       isIncoming: isRingingNow || _state.isIncoming,

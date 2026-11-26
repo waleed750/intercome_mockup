@@ -13,6 +13,14 @@ extern "C" {
 #define SYNCN_STR_MAX 128
 
 typedef struct {
+    /* [panels] */
+    bool panels_enabled;
+    char panels_role[16];
+    char panels_home[SYNCN_STR_MAX];
+    int panels_port;
+    char panels_door_vip[16];
+    char panels_iface[32];
+
     /* [door] — blank address means "learn it from the discovery broadcast" */
     char door_address[SYNCN_STR_MAX];
     int  door_port;
@@ -98,6 +106,7 @@ typedef struct {
     /* [log] */
     char log_level[32];
 } syncn_config;
+typedef syncn_config syncn_config_t;
 
 void syncn_config_defaults(syncn_config *cfg);
 

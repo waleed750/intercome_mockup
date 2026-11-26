@@ -24,6 +24,9 @@ typedef struct {
      * sees it. One leaked descriptor per frame, twenty a second. So frames go
      * only to clients that said they can take them. */
     bool wants_video;
+
+    /* Asked for the door's sound (text lines, so no descriptor trouble). */
+    bool wants_audio;
 } ipc_client;
 
 struct syncn_ipc {
@@ -34,6 +37,8 @@ struct syncn_ipc {
     syncn_ipc_handler handler;
     syncn_ipc_gone_cb on_gone;
     void *user;
+    int talk_owner;   /* client index holding the remote microphone, or -1 */
+    int remote_owner;
 };
 
 void syncn_ipc_set_disconnect_handler(syncn_ipc *ipc, syncn_ipc_gone_cb cb)
@@ -44,6 +49,7 @@ void syncn_ipc_set_disconnect_handler(syncn_ipc *ipc, syncn_ipc_gone_cb cb)
 
 static const struct { const char *name; syncn_ipc_cmd cmd; } COMMANDS[] = {
     { "answer",        SYNCN_IPC_CMD_ANSWER        },
+    { "answer_remote", SYNCN_IPC_CMD_ANSWER_REMOTE },
     { "reject",        SYNCN_IPC_CMD_REJECT        },
     { "hangup",        SYNCN_IPC_CMD_HANGUP        },
     { "unlock",        SYNCN_IPC_CMD_UNLOCK        },
@@ -54,6 +60,9 @@ static const struct { const char *name; syncn_ipc_cmd cmd; } COMMANDS[] = {
     { "get_state",     SYNCN_IPC_CMD_GET_STATE     },
     { "frame_done",    SYNCN_IPC_CMD_FRAME_DONE    },
     { "subscribe_video", SYNCN_IPC_CMD_SUBSCRIBE_VIDEO },
+    { "subscribe_audio", SYNCN_IPC_CMD_SUBSCRIBE_AUDIO },
+    { "talk",            SYNCN_IPC_CMD_TALK            },
+    { "audio_in",        SYNCN_IPC_CMD_AUDIO_IN        },
 };
 
 syncn_ipc *syncn_ipc_start(const char *path, syncn_ipc_handler handler, void *user)
@@ -67,6 +76,8 @@ syncn_ipc *syncn_ipc_start(const char *path, syncn_ipc_handler handler, void *us
     snprintf(ipc->path, sizeof ipc->path, "%s", path);
     ipc->handler = handler;
     ipc->user    = user;
+    ipc->talk_owner = -1;
+    ipc->remote_owner = -1;
     for (int i = 0; i < SYNCN_IPC_MAX_CLIENTS; i++)
         ipc->clients[i].fd = -1;
 
@@ -167,11 +178,36 @@ static void drop_client(syncn_ipc *ipc, int idx)
     if (ipc->clients[idx].fd < 0)
         return;
     const bool had_video = ipc->clients[idx].wants_video;
+    const bool was_talker = (ipc->talk_owner == idx);
+    const bool was_remote = (ipc->remote_owner == idx);
 
     close(ipc->clients[idx].fd);
     ipc->clients[idx].fd = -1;
     ipc->clients[idx].in_len = 0;
     ipc->clients[idx].wants_video = false;
+    ipc->clients[idx].wants_audio = false;
+    if (was_remote) {
+        ipc->remote_owner = -1;
+        ipc->talk_owner = -1;
+        if (ipc->handler) {
+            syncn_ipc_message gone = { .cmd = SYNCN_IPC_CMD_REMOTE_GONE,
+                                       .client_index = idx };
+            ipc->handler(&gone, ipc->user);
+        }
+    }
+    if (was_talker && !was_remote) {
+        /* A remote microphone must never outlive the connection that owned it:
+         * the door would hear silence for the rest of the call. */
+        ipc->talk_owner = -1;
+        LOG_INFO("ipc: the talking client left, the panel microphone is back");
+        if (ipc->handler) {
+            syncn_ipc_message off;
+            memset(&off, 0, sizeof off);
+            off.cmd = SYNCN_IPC_CMD_TALK;
+            off.flag = false;
+            ipc->handler(&off, ipc->user);
+        }
+    }
     if (ipc->n_clients)
         ipc->n_clients--;
     LOG_INFO("ipc: UI disconnected (%u still connected)", ipc->n_clients);
@@ -200,7 +236,10 @@ static void dispatch_line(syncn_ipc *ipc, int client_idx, char *line)
     }
 
     const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "cmd");
-    syncn_ipc_message msg = { .cmd = SYNCN_IPC_CMD_UNKNOWN, .flag = false, .id = 0 };
+    syncn_ipc_message msg;
+    memset(&msg, 0, sizeof msg);
+    msg.cmd = SYNCN_IPC_CMD_UNKNOWN;
+    msg.client_index = client_idx;
 
     if (cJSON_IsString(c) && c->valuestring) {
         for (size_t i = 0; i < sizeof COMMANDS / sizeof COMMANDS[0]; i++) {
@@ -228,6 +267,15 @@ static void dispatch_line(syncn_ipc *ipc, int client_idx, char *line)
     if (cJSON_IsNumber(id) && id->valuedouble >= 1.0)
         msg.id = (uint64_t)id->valuedouble;
 
+    /* audio_in's frame is read here, before the parse tree is freed. A frame
+     * that is not exactly 160 bytes of valid base64 is not a frame. */
+    int audio_len = -1;
+    if (msg.cmd == SYNCN_IPC_CMD_AUDIO_IN) {
+        const cJSON *a = cJSON_GetObjectItemCaseSensitive(root, "alaw");
+        if (cJSON_IsString(a) && a->valuestring)
+            audio_len = syncn_b64_decode(a->valuestring, msg.alaw, sizeof msg.alaw);
+    }
+
     cJSON_Delete(root);
 
     if (msg.cmd == SYNCN_IPC_CMD_SUBSCRIBE_VIDEO) {
@@ -235,6 +283,48 @@ static void dispatch_line(syncn_ipc *ipc, int client_idx, char *line)
         ipc->clients[client_idx].wants_video = true;
         LOG_INFO("ipc: client %d subscribed to video frames", client_idx);
         return;
+    }
+
+    if (msg.cmd == SYNCN_IPC_CMD_SUBSCRIBE_AUDIO) {
+        ipc->clients[client_idx].wants_audio = true;
+        LOG_INFO("ipc: client %d subscribed to the door's sound", client_idx);
+        return;
+    }
+
+    if (msg.cmd == SYNCN_IPC_CMD_TALK) {
+        if (ipc->remote_owner >= 0 && client_idx != ipc->remote_owner) {
+            LOG_WARN("ipc: client %d may not talk; client %d answered the call",
+                     client_idx, ipc->remote_owner);
+            return;
+        }
+        if (msg.flag) {
+            if (ipc->talk_owner >= 0 && ipc->talk_owner != client_idx) {
+                LOG_WARN("ipc: client %d asked to talk but client %d already does",
+                         client_idx, ipc->talk_owner);
+                return;
+            }
+            ipc->talk_owner = client_idx;
+        } else {
+            if (ipc->talk_owner != client_idx)
+                return;   /* only the talker may stop the talking */
+            ipc->talk_owner = -1;
+        }
+    }
+
+    if (msg.cmd == SYNCN_IPC_CMD_ANSWER_REMOTE) {
+        if (ipc->remote_owner >= 0 && ipc->remote_owner != client_idx) {
+            LOG_WARN("ipc: remote answer refused; client %d already owns the call", ipc->remote_owner);
+            return;
+        }
+        ipc->remote_owner = client_idx;
+        ipc->talk_owner = client_idx;
+        ipc->clients[client_idx].wants_audio = true;
+    }
+
+    if (msg.cmd == SYNCN_IPC_CMD_AUDIO_IN) {
+        if (client_idx != ipc->talk_owner || audio_len != SYNCN_IPC_AUDIO_BYTES)
+            return;       /* not the talker, or not exactly one frame */
+        msg.alaw_len = (size_t)audio_len;
     }
 
     if (msg.cmd != SYNCN_IPC_CMD_UNKNOWN && ipc->handler)
@@ -325,6 +415,7 @@ void syncn_ipc_handle(syncn_ipc *ipc, const struct pollfd *fds, int count)
                 ipc->clients[slot].fd = fd;
                 ipc->clients[slot].in_len = 0;
                 ipc->clients[slot].wants_video = false;
+                ipc->clients[slot].wants_audio = false;
                 ipc->n_clients++;
                 LOG_INFO("ipc: UI connected (%u total)", ipc->n_clients);
 
@@ -456,6 +547,68 @@ bool syncn_ipc_send_fd(syncn_ipc *ipc, const char *json_line, int fd)
             drop_client(ipc, i);
     }
     return any;
+}
+
+void syncn_ipc_release_talk(syncn_ipc *ipc)
+{
+    if (ipc && ipc->talk_owner >= 0) {
+        ipc->talk_owner = -1;
+        syncn_ipc_broadcast(ipc, "{\"event\":\"talk\",\"active\":false,\"reason\":\"call ended\"}");
+    }
+}
+
+unsigned syncn_ipc_audio_client_count(const syncn_ipc *ipc)
+{
+    if (!ipc)
+        return 0;
+    unsigned n = 0;
+    for (int i = 0; i < SYNCN_IPC_MAX_CLIENTS; i++)
+        if (ipc->clients[i].fd >= 0 && ipc->clients[i].wants_audio)
+            n++;
+    return n;
+}
+
+int syncn_ipc_remote_owner(const syncn_ipc *ipc)
+{
+    return ipc ? ipc->remote_owner : -1;
+}
+
+void syncn_ipc_clear_remote_owner(syncn_ipc *ipc)
+{
+    if (!ipc) return;
+    ipc->remote_owner = -1;
+    ipc->talk_owner = -1;
+}
+
+void syncn_ipc_broadcast_audio(syncn_ipc *ipc, uint32_t seq,
+                               const uint8_t *alaw, size_t len)
+{
+    if (!ipc || !alaw || len == 0 || len > 480)
+        return;
+
+    char b64[1024];
+    if (syncn_b64_encode(alaw, len, b64, sizeof b64) == 0)
+        return;
+    char buf[1100];
+    const int total = snprintf(buf, sizeof buf,
+                               "{\"event\":\"audio\",\"seq\":%u,\"alaw\":\"%s\"}\n",
+                               (unsigned)seq, b64);
+    if (total <= 0 || (size_t)total >= sizeof buf)
+        return;
+
+    for (int i = 0; i < SYNCN_IPC_MAX_CLIENTS; i++) {
+        if (ipc->clients[i].fd < 0 || !ipc->clients[i].wants_audio)
+            continue;
+        const ssize_t n = send(ipc->clients[i].fd, buf, (size_t)total,
+                               MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                drop_client(ipc, i);
+            /* else: that client is behind; it misses this frame. */
+        } else if (n < total) {
+            drop_client(ipc, i);   /* half a line is unrecoverable */
+        }
+    }
 }
 
 void syncn_ipc_broadcast(syncn_ipc *ipc, const char *json_line)

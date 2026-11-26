@@ -152,3 +152,54 @@ bool syncn_local_mac_hex(char *out, size_t cap)
     freeifaddrs(ifa);
     return found;
 }
+
+/* ------------------------------------------------------------------ base64 --- */
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+size_t syncn_b64_encode(const uint8_t *in, size_t len, char *out, size_t cap)
+{
+    const size_t need = ((len + 2) / 3) * 4;
+    if (cap < need + 1)
+        return 0;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t v = ((uint32_t)in[i] << 16) |
+                           ((i + 1 < len ? in[i + 1] : 0u) << 8) |
+                           (i + 2 < len ? in[i + 2] : 0u);
+        out[o++] = B64[(v >> 18) & 63];
+        out[o++] = B64[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? B64[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? B64[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+int syncn_b64_decode(const char *in, uint8_t *out, size_t cap)
+{
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        int v;
+        if (*p >= 'A' && *p <= 'Z') v = *p - 'A';
+        else if (*p >= 'a' && *p <= 'z') v = *p - 'a' + 26;
+        else if (*p >= '0' && *p <= '9') v = *p - '0' + 52;
+        else if (*p == '+') v = 62;
+        else if (*p == '/') v = 63;
+        else if (*p == '=') { pad++; continue; }
+        else return -1;
+        if (pad)
+            return -1;      /* data after padding */
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= cap)
+                return -1;
+            out[o++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    return pad > 2 ? -1 : (int)o;
+}
