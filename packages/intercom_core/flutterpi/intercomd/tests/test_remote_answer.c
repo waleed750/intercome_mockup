@@ -294,6 +294,63 @@ static door *door_connect(int port)
     return d;
 }
 
+typedef struct {
+    int  listen_fd;
+    int  port;
+    door *accepted;
+    pthread_t th;
+} door_srv;
+
+static void *door_accept_thread(void *arg)
+{
+    door_srv *s = arg;
+    const int fd = accept(s->listen_fd, NULL, NULL);
+    if (fd >= 0) {
+        door *d = calloc(1, sizeof *d);
+        if (d) {
+            pthread_mutex_init(&d->mu, NULL);
+            d->fd = fd;
+            pthread_create(&d->th, NULL, door_reader, d);
+            s->accepted = d;
+        } else {
+            close(fd);
+        }
+    }
+    return NULL;
+}
+
+static bool door_srv_start(door_srv *s)
+{
+    memset(s, 0, sizeof *s);
+    s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (s->listen_fd < 0)
+        return false;
+    int one = 1;
+    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = { .sin_family = AF_INET,
+                             .sin_port = 0,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (bind(s->listen_fd, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(s->listen_fd, 4) != 0) {
+        close(s->listen_fd);
+        s->listen_fd = -1;
+        return false;
+    }
+    socklen_t len = sizeof a;
+    getsockname(s->listen_fd, (struct sockaddr *)&a, &len);
+    s->port = ntohs(a.sin_port);
+    pthread_create(&s->th, NULL, door_accept_thread, s);
+    return true;
+}
+
+static door *door_srv_wait(door_srv *s)
+{
+    pthread_join(s->th, NULL);
+    close(s->listen_fd);
+    s->listen_fd = -1;
+    return s->accepted;
+}
+
 static void door_send_control(door *d, const char *json)
 {
     const size_t len = strlen(json);
@@ -521,7 +578,7 @@ static void *call_thread(void *arg)
     return NULL;
 }
 
-static bool harness_start(harness *h)
+static bool harness_start_with_door_port(harness *h, int door_port)
 {
     memset(h, 0, sizeof *h);
     h->port = free_port();
@@ -532,7 +589,7 @@ static bool harness_start(harness *h)
     syncn_config cfg;
     syncn_config_defaults(&cfg);
     cfg.listen_port = h->port;
-    cfg.door_port   = h->port;
+    cfg.door_port   = door_port > 0 ? door_port : h->port;
     cfg.ring        = false;
     cfg.video_idle_preview = false;
     snprintf(cfg.video_present, sizeof cfg.video_present, "none");
@@ -544,6 +601,11 @@ static bool harness_start(harness *h)
         return false;
     pthread_create(&h->th, NULL, call_thread, h->call);
     return true;
+}
+
+static bool harness_start(harness *h)
+{
+    return harness_start_with_door_port(h, 0);
 }
 
 static void harness_stop(harness *h)
@@ -943,6 +1005,250 @@ void suite_remote_answer(void)
                 door_close(d);
             }
             ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("remote preview: preview_by:remote, unlock works, non-owner stop ignored, owner stop -> idle");
+    {
+        door_srv ds;
+        CHECK(door_srv_start(&ds));
+        harness h;
+        CHECK(harness_start_with_door_port(&h, ds.port));
+        if (h.call) {
+            const int panel_fd = ipc_connect(h.ipc_path);
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(panel_fd >= 0 && remote_fd >= 0);
+            ipc_rd panel = { .fd = panel_fd, .len = 0 };
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&panel, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            ipc_say(remote_fd, "{\"cmd\":\"preview_remote\"}");
+            door *d = door_srv_wait(&ds);
+            CHECK(d != NULL);
+            if (d) {
+                CHECK(ipc_expect_both(&remote, "\"state\":\"preview\"",
+                                      "\"preview_by\":\"remote\"", 2500));
+                ipc_say(remote_fd, "{\"cmd\":\"get_state\"}");
+                CHECK(ipc_expect_both(&remote, "\"answered_by\":\"\"",
+                                      "\"preview_by\":\"remote\"", 1000));
+
+                /* Remote owner may unlock during preview. */
+                ipc_say(remote_fd, "{\"cmd\":\"unlock\"}");
+                CHECK(door_saw_control(d, "OpenDoor") ||
+                      (usleep(300000), door_saw_control(d, "OpenDoor")));
+
+                /* Non-owner preview_stop must not stop remote preview. */
+                ipc_say(panel_fd, "{\"cmd\":\"preview_stop\"}");
+                CHECK(ipc_absent(&remote, "\"state\":\"idle\"", 250));
+
+                /* Owner preview_stop returns to idle cleanly. */
+                ipc_say(remote_fd, "{\"cmd\":\"preview_stop\"}");
+                CHECK(door_saw_control(d, "HangUp") ||
+                      (usleep(1000000), door_saw_control(d, "HangUp")));
+                CHECK(ipc_expect_both(&remote, "\"state\":\"idle\"",
+                                      "\"preview_by\":\"\"", 2500));
+                door_close(d);
+            }
+            ipc_close(remote_fd);
+            ipc_close(panel_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("remote preview: owner disconnect stops preview");
+    {
+        door_srv ds;
+        CHECK(door_srv_start(&ds));
+        harness h;
+        CHECK(harness_start_with_door_port(&h, ds.port));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0 && remote_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            ipc_say(remote_fd, "{\"cmd\":\"preview_remote\"}");
+            door *d = door_srv_wait(&ds);
+            CHECK(d != NULL);
+            if (d) {
+                CHECK(ipc_expect_both(&obs, "\"state\":\"preview\"",
+                                      "\"preview_by\":\"remote\"", 2500));
+
+                ipc_close(remote_fd);
+                CHECK(door_saw_control(d, "HangUp") ||
+                      (usleep(1000000), door_saw_control(d, "HangUp")));
+                CHECK(ipc_expect(&obs, "\"state\":\"idle\"", 2500));
+                door_close(d);
+            } else {
+                ipc_close(remote_fd);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("remote call_remote from preview and from idle: answered_by:remote, remote-left");
+    {
+        /* 1. Upgrade from remote preview via call_remote. */
+        door_srv ds;
+        CHECK(door_srv_start(&ds));
+        harness h;
+        CHECK(harness_start_with_door_port(&h, ds.port));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0 && remote_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            ipc_say(remote_fd, "{\"cmd\":\"preview_remote\"}");
+            door *d = door_srv_wait(&ds);
+            CHECK(d != NULL);
+            if (d) {
+                CHECK(ipc_expect_both(&remote, "\"state\":\"preview\"",
+                                      "\"preview_by\":\"remote\"", 2500));
+
+                ipc_say(remote_fd, "{\"cmd\":\"call_remote\"}");
+                CHECK(ipc_expect_both(&remote, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+                CHECK(ipc_expect_both(&obs, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+
+                /* Remote audio works and panel mic/speaker stay quiet. */
+                for (int i = 0; i < 5; i++)
+                    door_send_audio(d, DOOR_AUDIO_BYTE);
+                usleep(250000);
+                CHECK_EQ_INT(atomic_load(&FA.downlink_frames), 0);
+
+                ipc_say(remote_fd, "{\"cmd\":\"talk\",\"value\":true}");
+                CHECK(ipc_expect(&remote, "\"event\":\"talk\",\"active\":true", 1500));
+                char line[1024];
+                remote_frame_line(line, sizeof line, REMOTE_BYTE);
+                for (int i = 0; i < 30; i++) {
+                    ipc_say(remote_fd, line);
+                    usleep(20000);
+                }
+                usleep(200000);
+                CHECK(door_saw_audio(d, REMOTE_BYTE));
+                CHECK(door_audio_only_silence_or_remote(d));
+                CHECK(!door_saw_audio(d, CAPTURE_BYTE));
+
+                ipc_close(remote_fd);
+                CHECK(ipc_expect_both(&obs, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"remote-left\"", 2500));
+                door_close(d);
+            } else {
+                ipc_close(remote_fd);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+
+        /* 2. Direct call_remote from idle -> hangup -> remote-hangup. */
+        door_srv ds2;
+        CHECK(door_srv_start(&ds2));
+        harness h2;
+        CHECK(harness_start_with_door_port(&h2, ds2.port));
+        if (h2.call) {
+            const int remote_fd = ipc_connect(h2.ipc_path);
+            CHECK(remote_fd >= 0);
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            ipc_say(remote_fd, "{\"cmd\":\"call_remote\"}");
+            door *d2 = door_srv_wait(&ds2);
+            CHECK(d2 != NULL);
+            if (d2) {
+                CHECK(ipc_expect_both(&remote, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+                ipc_say(remote_fd, "{\"cmd\":\"hangup\"}");
+                CHECK(ipc_expect_both(&remote, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"remote-hangup\"", 2500));
+                door_close(d2);
+            }
+            ipc_close(remote_fd);
+            harness_stop(&h2);
+        }
+    }
+
+    SUITE("panel take-over during remote preview: call upgrades to panel");
+    {
+        door_srv ds;
+        CHECK(door_srv_start(&ds));
+        harness h;
+        CHECK(harness_start_with_door_port(&h, ds.port));
+        if (h.call) {
+            const int panel_fd = ipc_connect(h.ipc_path);
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(panel_fd >= 0 && remote_fd >= 0);
+            ipc_rd panel = { .fd = panel_fd, .len = 0 };
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&panel, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            ipc_say(remote_fd, "{\"cmd\":\"preview_remote\"}");
+            door *d = door_srv_wait(&ds);
+            CHECK(d != NULL);
+            if (d) {
+                CHECK(ipc_expect_both(&remote, "\"state\":\"preview\"",
+                                      "\"preview_by\":\"remote\"", 2500));
+
+                /* Panel takes over via cmd:call. */
+                ipc_say(panel_fd, "{\"cmd\":\"call\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"panel\"", 2500));
+                CHECK(ipc_expect_both(&remote, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"panel\"", 2500));
+
+                /* Panel mic reaches door; remote disconnect does not hang up panel call. */
+                usleep(250000);
+                CHECK(door_saw_audio(d, CAPTURE_BYTE));
+                ipc_close(remote_fd);
+                CHECK(ipc_absent(&panel, "\"state\":\"idle\"", 300));
+
+                ipc_say(panel_fd, "{\"cmd\":\"hangup\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"panel-hangup\"", 2500));
+                door_close(d);
+            } else {
+                ipc_close(remote_fd);
+            }
+            ipc_close(panel_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("panel preview reports preview_by:panel");
+    {
+        door_srv ds;
+        CHECK(door_srv_start(&ds));
+        harness h;
+        CHECK(harness_start_with_door_port(&h, ds.port));
+        if (h.call) {
+            const int panel_fd = ipc_connect(h.ipc_path);
+            CHECK(panel_fd >= 0);
+            ipc_rd panel = { .fd = panel_fd, .len = 0 };
+            CHECK(ipc_expect(&panel, "\"event\":\"state\"", 1000));
+
+            ipc_say(panel_fd, "{\"cmd\":\"preview_start\"}");
+            door *d = door_srv_wait(&ds);
+            CHECK(d != NULL);
+            if (d) {
+                CHECK(ipc_expect_both(&panel, "\"state\":\"preview\"",
+                                      "\"preview_by\":\"panel\"", 2500));
+                ipc_say(panel_fd, "{\"cmd\":\"preview_stop\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"idle\"",
+                                      "\"preview_by\":\"\"", 2500));
+                door_close(d);
+            }
+            ipc_close(panel_fd);
             harness_stop(&h);
         }
     }

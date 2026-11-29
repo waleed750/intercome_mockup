@@ -212,18 +212,21 @@ class IntercomdState {
     this.door = '',
     this.muted = false,
     this.answeredRemotely = false,
+    this.previewRemotely = false,
   });
 
   final IntercomdPhase phase;
   final String door;
   final bool muted;
   final bool answeredRemotely;
+  final bool previewRemotely;
 
   factory IntercomdState.fromJson(Map<String, dynamic> json) => IntercomdState(
         phase: IntercomdPhase.parse(json['state'] as String?),
         door: (json['door'] as String?) ?? '',
         muted: (json['muted'] as bool?) ?? false,
         answeredRemotely: json['answered_by'] == 'remote',
+        previewRemotely: json['preview_by'] == 'remote',
       );
 
   IntercomdState copyWith({
@@ -231,6 +234,7 @@ class IntercomdState {
     String? door,
     bool? muted,
     bool? answeredRemotely,
+    bool? previewRemotely,
     bool offline = false,
   }) =>
       IntercomdState(
@@ -239,5 +243,7 @@ class IntercomdState {
         muted: muted ?? this.muted,
         answeredRemotely:
             offline ? false : (answeredRemotely ?? this.answeredRemotely),
+        previewRemotely:
+            offline ? false : (previewRemotely ?? this.previewRemotely),
       );
 }

@@ -18,6 +18,7 @@ final class CallUiState {
     this.discoveryListening = false,
     this.isIncoming = false,
     this.answeredRemotely = false,
+    this.previewRemotely = false,
   });
 
   final CallPhase phase;
@@ -41,6 +42,7 @@ final class CallUiState {
   // upgraded from the already-visible preview doesn't need one.
   final bool isIncoming;
   final bool answeredRemotely;
+  final bool previewRemotely;
 
   bool get isInCall =>
       phase == CallPhase.connecting || phase == CallPhase.connected;
@@ -63,6 +65,7 @@ final class CallUiState {
     bool? discoveryListening,
     bool? isIncoming,
     bool? answeredRemotely,
+    bool? previewRemotely,
   }) {
     return CallUiState(
       phase: phase ?? this.phase,
@@ -85,6 +88,7 @@ final class CallUiState {
       discoveryListening: discoveryListening ?? this.discoveryListening,
       isIncoming: isIncoming ?? this.isIncoming,
       answeredRemotely: answeredRemotely ?? this.answeredRemotely,
+      previewRemotely: previewRemotely ?? this.previewRemotely,
     );
   }
 }

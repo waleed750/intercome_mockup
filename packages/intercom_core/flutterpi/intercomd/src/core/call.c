@@ -122,11 +122,19 @@ static void publish_state(syncn_call *c)
 
     const char *door = door_address(c);
     const char *ended = (c->state == SYNCN_CALL_IDLE) ? c->ended_reason : NULL;
+    const char *answered_by =
+        (c->state == SYNCN_CALL_PREVIEW) ? "" :
+        (c->owner == OWNER_PANEL ? "panel" :
+         c->owner == OWNER_REMOTE ? "remote" : "");
+    const char *preview_by =
+        (c->state == SYNCN_CALL_PREVIEW)
+            ? (c->owner == OWNER_REMOTE ? "remote" : "panel")
+            : "";
     char line[512];
     snprintf(line, sizeof line,
              "{\"event\":\"state\",\"state\":\"%s\",\"door\":\"%s\","
              "\"muted\":%s,\"audio\":%s,\"video_frames\":%llu,\"preview_auto\":%s,"
-             "\"live_view\":%s,\"answered_by\":\"%s\"%s%s%s}",
+             "\"live_view\":%s,\"answered_by\":\"%s\",\"preview_by\":\"%s\"%s%s%s}",
              syncn_call_state_name(c->state),
              door ? door : "",
              (c->audio && syncn_audio_muted(c->audio)) ? "true" : "false",
@@ -134,7 +142,8 @@ static void publish_state(syncn_call *c)
              (unsigned long long)c->video_frames,
              c->preview_is_auto ? "true" : "false",
              c->cfg.video_idle_preview ? "true" : "false",
-             c->owner == OWNER_PANEL ? "panel" : c->owner == OWNER_REMOTE ? "remote" : "",
+             answered_by,
+             preview_by,
              ended ? ",\"ended_reason\":\"" : "",
              ended ? ended : "",
              ended ? "\"" : "");
@@ -665,6 +674,21 @@ static const char *door_address(const syncn_call *c)
 
 bool syncn_call_dial(syncn_call *c)
 {
+    if (c->state == SYNCN_CALL_PREVIEW && c->owner == OWNER_REMOTE) {
+        LOG_INFO("call: panel taking over remote preview as a call");
+        talk_stop(c);
+        c->owner = OWNER_PANEL;
+        c->preview_is_auto = false;
+        c->talk_refused_logged = false;
+        atomic_store_explicit(&c->remote_exclusive, false, memory_order_release);
+        syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_release_talk(c->ipc);
+        c->audio_wanted = true;
+        video_session_start(c);
+        audio_start(c);
+        set_state(c, SYNCN_CALL_CONNECTED);
+        return true;
+    }
     if (c->state != SYNCN_CALL_IDLE) {
         LOG_WARN("call: already %s", syncn_call_state_name(c->state));
         return false;
@@ -713,6 +737,109 @@ bool syncn_call_preview(syncn_call *c)
      * request to talk. */
     schedule_start_talk(c, true);
     set_state(c, SYNCN_CALL_PREVIEW);
+    return true;
+}
+
+static bool syncn_call_preview_remote(syncn_call *c)
+{
+    if (c->state == SYNCN_CALL_PREVIEW) {
+        if (c->owner == OWNER_REMOTE)
+            return true;
+        if (c->preview_is_auto) {
+            c->preview_is_auto = false;
+            c->owner = OWNER_REMOTE;
+            publish_state(c);
+            return true;
+        }
+        LOG_WARN("call: remote preview refused; panel preview already active");
+        if (c->owner != OWNER_REMOTE)
+            syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"preview_refused\",\"reason\":\"already previewing\"}");
+        return false;
+    }
+    if (c->state != SYNCN_CALL_IDLE) {
+        LOG_WARN("call: remote preview refused; already %s", syncn_call_state_name(c->state));
+        if (c->owner != OWNER_REMOTE)
+            syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"preview_refused\",\"reason\":\"busy\"}");
+        return false;
+    }
+    const char *addr = door_address(c);
+    if (!addr) {
+        LOG_ERR("call: no door address for remote preview");
+        syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"preview_refused\",\"reason\":\"no door address\"}");
+        return false;
+    }
+
+    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    if (!c->conn) {
+        syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"preview_refused\",\"reason\":\"dial failed\"}");
+        return false;
+    }
+
+    c->owner = OWNER_REMOTE;
+    c->preview_is_auto = false;
+    c->audio_wanted = false;
+    send_answer_sequence(c);
+    video_session_start(c);
+    schedule_start_talk(c, true);
+    set_state(c, SYNCN_CALL_PREVIEW);
+    return true;
+}
+
+static bool syncn_call_dial_remote(syncn_call *c)
+{
+    if (c->state == SYNCN_CALL_CONNECTED && c->owner == OWNER_REMOTE)
+        return true;
+
+    if (c->state == SYNCN_CALL_PREVIEW) {
+        c->preview_is_auto = false;
+        atomic_store_explicit(&c->remote_exclusive, true, memory_order_release);
+        c->owner = OWNER_REMOTE;
+        c->talk_refused_logged = false;
+        c->audio_wanted = true;
+        audio_start(c);
+        LOG_INFO("call: remote call started from preview; panel speaker and microphone are off");
+        set_state(c, SYNCN_CALL_CONNECTED);
+        return true;
+    }
+
+    if (c->state != SYNCN_CALL_IDLE) {
+        LOG_WARN("call: remote call refused; already %s", syncn_call_state_name(c->state));
+        if (c->owner != OWNER_REMOTE)
+            syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"busy\"}");
+        return false;
+    }
+
+    const char *addr = door_address(c);
+    if (!addr) {
+        LOG_ERR("call: no door address for remote call");
+        syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"no door address\"}");
+        return false;
+    }
+
+    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    if (!c->conn) {
+        syncn_ipc_clear_remote_owner(c->ipc);
+        syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"dial failed\"}");
+        return false;
+    }
+
+    atomic_store_explicit(&c->remote_exclusive, true, memory_order_release);
+    c->owner = OWNER_REMOTE;
+    c->talk_refused_logged = false;
+    set_state(c, SYNCN_CALL_CONNECTING);
+    c->audio_wanted = true;
+    send_answer_sequence(c);
+    video_session_start(c);
+    schedule_start_talk(c, false);
+    audio_start(c);
+    LOG_INFO("call: dialed remotely; panel speaker and microphone are off");
+    set_state(c, SYNCN_CALL_CONNECTED);
     return true;
 }
 
@@ -863,15 +990,22 @@ static void ipc_command(const syncn_ipc_message *msg, void *user)
             call_hangup_with_reason(c, "remote-left");
         }
         break;
-    case SYNCN_IPC_CMD_CALL:          syncn_call_dial(c);    break;
-    case SYNCN_IPC_CMD_PREVIEW_START: syncn_call_preview(c); break;
-    case SYNCN_IPC_CMD_UNLOCK:        syncn_call_unlock(c);  break;
+    case SYNCN_IPC_CMD_CALL:           syncn_call_dial(c);           break;
+    case SYNCN_IPC_CMD_CALL_REMOTE:    syncn_call_dial_remote(c);    break;
+    case SYNCN_IPC_CMD_PREVIEW_START:  syncn_call_preview(c);        break;
+    case SYNCN_IPC_CMD_PREVIEW_REMOTE: syncn_call_preview_remote(c); break;
+    case SYNCN_IPC_CMD_UNLOCK:         syncn_call_unlock(c);         break;
 
     case SYNCN_IPC_CMD_REJECT:
     case SYNCN_IPC_CMD_HANGUP:
     case SYNCN_IPC_CMD_PREVIEW_STOP:
         /* Reject, hang up and stop-preview are the same wire action: tell the
          * door we are done and tear the connection down. */
+        if (msg->cmd == SYNCN_IPC_CMD_PREVIEW_STOP &&
+            c->owner == OWNER_REMOTE && c->ipc &&
+            msg->client_index != syncn_ipc_remote_owner(c->ipc)) {
+            break;
+        }
         if (msg->cmd == SYNCN_IPC_CMD_HANGUP &&
             c->owner == OWNER_REMOTE && c->ipc &&
             msg->client_index == syncn_ipc_remote_owner(c->ipc))

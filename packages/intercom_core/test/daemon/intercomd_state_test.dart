@@ -37,4 +37,40 @@ void main() {
       expect(state.copyWith(offline: true).answeredRemotely, isFalse);
     });
   });
+
+  group('IntercomdState.previewRemotely', () {
+    test('parses remote preview ownership', () {
+      final state = IntercomdState.fromJson({
+        'event': 'state',
+        'state': 'preview',
+        'preview_by': 'remote',
+      });
+
+      expect(state.previewRemotely, isTrue);
+    });
+
+    test('is false when previewing on panel or when preview_by is missing', () {
+      final panel = IntercomdState.fromJson({
+        'event': 'state',
+        'state': 'preview',
+        'preview_by': 'panel',
+      });
+      final missing = IntercomdState.fromJson({
+        'event': 'state',
+        'state': 'preview',
+      });
+
+      expect(panel.previewRemotely, isFalse);
+      expect(missing.previewRemotely, isFalse);
+    });
+
+    test('offline copy resets remote preview ownership', () {
+      const state = IntercomdState(
+        phase: IntercomdPhase.preview,
+        previewRemotely: true,
+      );
+
+      expect(state.copyWith(offline: true).previewRemotely, isFalse);
+    });
+  });
 }

@@ -54,7 +54,9 @@ static const struct { const char *name; syncn_ipc_cmd cmd; } COMMANDS[] = {
     { "hangup",        SYNCN_IPC_CMD_HANGUP        },
     { "unlock",        SYNCN_IPC_CMD_UNLOCK        },
     { "call",          SYNCN_IPC_CMD_CALL          },
+    { "call_remote",   SYNCN_IPC_CMD_CALL_REMOTE   },
     { "preview_start", SYNCN_IPC_CMD_PREVIEW_START },
+    { "preview_remote", SYNCN_IPC_CMD_PREVIEW_REMOTE },
     { "preview_stop",  SYNCN_IPC_CMD_PREVIEW_STOP  },
     { "set_mute",      SYNCN_IPC_CMD_SET_MUTE      },
     { "get_state",     SYNCN_IPC_CMD_GET_STATE     },
@@ -311,14 +313,23 @@ static void dispatch_line(syncn_ipc *ipc, int client_idx, char *line)
         }
     }
 
-    if (msg.cmd == SYNCN_IPC_CMD_ANSWER_REMOTE) {
+    if (msg.cmd == SYNCN_IPC_CMD_ANSWER_REMOTE ||
+        msg.cmd == SYNCN_IPC_CMD_CALL_REMOTE) {
         if (ipc->remote_owner >= 0 && ipc->remote_owner != client_idx) {
-            LOG_WARN("ipc: remote answer refused; client %d already owns the call", ipc->remote_owner);
+            LOG_WARN("ipc: remote call/answer refused; client %d already owns the session", ipc->remote_owner);
             return;
         }
         ipc->remote_owner = client_idx;
         ipc->talk_owner = client_idx;
         ipc->clients[client_idx].wants_audio = true;
+    }
+
+    if (msg.cmd == SYNCN_IPC_CMD_PREVIEW_REMOTE) {
+        if (ipc->remote_owner >= 0 && ipc->remote_owner != client_idx) {
+            LOG_WARN("ipc: remote preview refused; client %d already owns the session", ipc->remote_owner);
+            return;
+        }
+        ipc->remote_owner = client_idx;
     }
 
     if (msg.cmd == SYNCN_IPC_CMD_AUDIO_IN) {

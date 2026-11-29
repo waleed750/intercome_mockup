@@ -136,9 +136,11 @@ final class DaemonCallController extends ChangeNotifier {
     // this controller just never told the video plugin to subscribe during
     // that phase, leaving videoTextureId null the whole time the door was
     // ringing regardless of what the daemon was already sending.
+    final isRemotePreview =
+        phase == CallPhase.previewing && daemon.previewRemotely;
     final shouldHaveVideo = phase == CallPhase.ringing ||
         phase == CallPhase.connected ||
-        phase == CallPhase.previewing;
+        (phase == CallPhase.previewing && !isRemotePreview);
     // A preview -> ringing/connected transition (a real call arriving while
     // previewing) needs a full stop+restart of the video pipeline, not just
     // "leave it active": the daemon's preview and the incoming call are two
@@ -167,6 +169,7 @@ final class DaemonCallController extends ChangeNotifier {
       muted: daemon.muted,
       answeredRemotely:
           daemon.answeredRemotely && phase == CallPhase.connected,
+      previewRemotely: isRemotePreview,
       transientMessage:
           daemon.phase == IntercomdPhase.offline ? 'Intercom offline' : null,
       isIncoming: isRingingNow || _state.isIncoming,
