@@ -701,4 +701,249 @@ void suite_remote_answer(void)
         ipc_close(obs_fd);
         harness_stop(&h);
     }
+
+    SUITE("end reason: door-hangup");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 2000));
+
+                ipc_say(obs_fd, "{\"cmd\":\"answer\"}");
+                CHECK(ipc_expect(&obs, "\"state\":\"connected\"", 2500));
+
+                door_send_control(d, "{\"command\":\"HangUp\"}");
+                CHECK(ipc_expect_both(&obs, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"door-hangup\"", 2500));
+                door_close(d);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("end reason: timeout");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 2000));
+
+                /* Door gives up while still ringing, with no reject/hangup from any client. */
+                door_close(d);
+                CHECK(ipc_expect_both(&obs, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"timeout\"", 2500));
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("end reason: panel-hangup");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int panel_fd = ipc_connect(h.ipc_path);
+            CHECK(panel_fd >= 0);
+            ipc_rd panel = { .fd = panel_fd, .len = 0 };
+            CHECK(ipc_expect(&panel, "\"event\":\"state\"", 1000));
+
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(remote_fd >= 0);
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&panel, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                /* Non-owner panel client hangs up a remotely answered call. */
+                door_call(d);
+                CHECK(ipc_expect(&panel, "\"state\":\"ringing\"", 2000));
+                ipc_say(remote_fd, "{\"cmd\":\"answer_remote\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+
+                ipc_say(panel_fd, "{\"cmd\":\"hangup\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"panel-hangup\"", 2500));
+                door_close(d);
+            }
+
+            /* Panel rejects a ringing call. */
+            door *d2 = door_connect(h.port);
+            CHECK(d2 != NULL);
+            if (d2) {
+                door_call(d2);
+                CHECK(ipc_expect(&panel, "\"state\":\"ringing\"", 2000));
+                ipc_say(panel_fd, "{\"cmd\":\"reject\"}");
+                CHECK(ipc_expect_both(&panel, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"panel-hangup\"", 2500));
+                door_close(d2);
+            }
+
+            ipc_close(remote_fd);
+            ipc_close(panel_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("end reason: remote-hangup");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(remote_fd >= 0);
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&remote, "\"state\":\"ringing\"", 2000));
+
+                ipc_say(remote_fd, "{\"cmd\":\"answer_remote\"}");
+                CHECK(ipc_expect_both(&remote, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+
+                ipc_say(remote_fd, "{\"cmd\":\"hangup\"}");
+                CHECK(ipc_expect_both(&remote, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"remote-hangup\"", 2500));
+                door_close(d);
+            }
+            ipc_close(remote_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("end reason: remote-left");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            const int remote_fd = ipc_connect(h.ipc_path);
+            CHECK(remote_fd >= 0);
+            ipc_rd remote = { .fd = remote_fd, .len = 0 };
+            CHECK(ipc_expect(&remote, "\"event\":\"state\"", 1000));
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 2000));
+
+                ipc_say(remote_fd, "{\"cmd\":\"answer_remote\"}");
+                CHECK(ipc_expect_both(&obs, "\"state\":\"connected\"",
+                                      "\"answered_by\":\"remote\"", 2500));
+
+                ipc_close(remote_fd);
+                CHECK(ipc_expect_both(&obs, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"remote-left\"", 2500));
+                door_close(d);
+            } else {
+                ipc_close(remote_fd);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("end reason: later get_state has no ended_reason");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 2000));
+
+                ipc_say(obs_fd, "{\"cmd\":\"answer\"}");
+                CHECK(ipc_expect(&obs, "\"state\":\"connected\"", 2500));
+
+                door_send_control(d, "{\"command\":\"HangUp\"}");
+                CHECK(ipc_expect_both(&obs, "\"state\":\"idle\"",
+                                      "\"ended_reason\":\"door-hangup\"", 2500));
+                CHECK(ipc_absent(&obs, "\"state\":\"idle\"", 150));
+
+                ipc_say(obs_fd, "{\"cmd\":\"get_state\"}");
+                char line[1024];
+                bool got_clean_idle = false;
+                const uint64_t end = syncn_now_ms() + 1500;
+                while (syncn_now_ms() <= end) {
+                    if (ipc_line(&obs, line, sizeof line, 50) &&
+                        strstr(line, "\"event\":\"state\"") &&
+                        strstr(line, "\"state\":\"idle\"")) {
+                        got_clean_idle = (strstr(line, "ended_reason") == NULL);
+                        break;
+                    }
+                }
+                CHECK(got_clean_idle);
+                door_close(d);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
+
+    SUITE("ringing call stays ringing after 35 s without input");
+    {
+        harness h;
+        CHECK(harness_start(&h));
+        if (h.call) {
+            const int obs_fd = ipc_connect(h.ipc_path);
+            CHECK(obs_fd >= 0);
+            ipc_rd obs = { .fd = obs_fd, .len = 0 };
+            CHECK(ipc_expect(&obs, "\"event\":\"state\"", 1000));
+
+            door *d = door_connect(h.port);
+            CHECK(d != NULL);
+            if (d) {
+                door_call(d);
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 2000));
+
+                /* Wait 35 s with no input: nothing should end the ringing call. */
+                CHECK(ipc_absent(&obs, "\"state\":\"idle\"", 35200));
+
+                ipc_say(obs_fd, "{\"cmd\":\"get_state\"}");
+                CHECK(ipc_expect(&obs, "\"state\":\"ringing\"", 1500));
+                door_close(d);
+            }
+            ipc_close(obs_fd);
+            harness_stop(&h);
+        }
+    }
 }

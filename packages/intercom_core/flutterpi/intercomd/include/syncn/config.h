@@ -96,6 +96,7 @@ typedef struct {
     /* [video] */
     char video_present[32];   /* overlay | texture | file */
     char video_dump_path[SYNCN_STR_MAX];
+    char video_h264_tap[SYNCN_STR_MAX];
     int  video_max_inflight;
 
     /* Keep the door's picture on screen whenever the panel is idle: open a

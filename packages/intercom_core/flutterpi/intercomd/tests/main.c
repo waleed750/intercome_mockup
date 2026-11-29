@@ -32,6 +32,7 @@ int main(void)
     suite_video_proto();
     suite_ringer();
     suite_audio_tap();
+    suite_h264_tap();
     suite_remote_answer();
 
     printf("\n%d checks, %d failed\n", syncn_tests_run, syncn_tests_failed);

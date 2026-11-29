@@ -1,5 +1,6 @@
 #include "syncn/config.h"
 #include "syncn/discovery.h"
+#include "syncn/h264_tap.h"
 #include "syncn/util.h"
 
 #include <ctype.h>
@@ -74,6 +75,7 @@ void syncn_config_defaults(syncn_config *cfg)
 
     copy(cfg->video_present,   sizeof cfg->video_present,   "file");
     copy(cfg->video_dump_path, sizeof cfg->video_dump_path, "/var/lib/syncn/door.h264");
+    copy(cfg->video_h264_tap,  sizeof cfg->video_h264_tap,  SYNCN_H264_TAP_DEFAULT_PATH);
     cfg->video_max_inflight = 4;
     cfg->video_idle_preview = false;
 
@@ -205,6 +207,7 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
         else if (MATCH("audio", "speaker_gain_db"))  cfg->speaker_gain_db  = atoi(val);
         else if (MATCH("video", "present"))          copy(cfg->video_present,   sizeof cfg->video_present,   val);
         else if (MATCH("video", "dump_path"))        copy(cfg->video_dump_path, sizeof cfg->video_dump_path, val);
+        else if (MATCH("video", "h264_tap"))         copy(cfg->video_h264_tap,  sizeof cfg->video_h264_tap,  val);
         else if (MATCH("video", "max_inflight"))     cfg->video_max_inflight = atoi(val);
         else if (MATCH("video", "idle_preview"))     cfg->video_idle_preview = parse_bool(val);
         else if (MATCH("log",   "level"))            copy(cfg->log_level, sizeof cfg->log_level, val);

@@ -28,6 +28,7 @@ add_library(syncn_protocol STATIC
     src/protocol/discovery.c
     src/audio/jitter.c
     src/video/h264.c
+    src/video/h264_tap.c
     src/audio/dsp.c
     src/video/dmabuf.c
     src/video/framepool.c
@@ -134,6 +135,10 @@ target_compile_definitions(door-sim PRIVATE _GNU_SOURCE)
 add_executable(h264-info tools/h264_info.c)
 target_link_libraries(h264-info PRIVATE syncn_protocol)
 
+add_executable(syncn-door-h264 tools/door_h264.c)
+target_include_directories(syncn-door-h264 PRIVATE include)
+target_compile_definitions(syncn-door-h264 PRIVATE _GNU_SOURCE)
+
 # ---------------------------------------------------------------- tests ------
 enable_testing()
 
@@ -160,6 +165,7 @@ add_executable(syncn_tests
     tests/test_video_proto.c
     tests/test_ringer.c
     tests/test_audio_tap.c
+    tests/test_h264_tap.c
     tests/test_remote_answer.c
     src/core/call.c
     src/net/net.c
@@ -167,6 +173,7 @@ add_executable(syncn_tests
 target_include_directories(syncn_tests PRIVATE tests)
 target_compile_definitions(syncn_tests PRIVATE _GNU_SOURCE)
 target_link_libraries(syncn_tests PRIVATE syncn_protocol pthread)
+add_dependencies(syncn_tests syncn-door-h264)
 
 if(SYNCN_SANITIZE)
     target_compile_options(syncn_tests PRIVATE -fsanitize=address,undefined -g)

@@ -5,6 +5,7 @@
 #include "syncn/net.h"
 #include "syncn/util.h"
 #include "syncn/video.h"
+#include "syncn/h264_tap.h"
 #include "syncn/ringer.h"
 #include "syncn/talkbuf.h"
 
@@ -56,6 +57,8 @@ struct syncn_call {
 
     syncn_call_state state;
     int owner;
+    const char *end_reason;
+    const char *ended_reason;
     atomic_bool remote_exclusive;
     bool talk_refused_logged;
     bool  running;
@@ -70,6 +73,7 @@ struct syncn_call {
     FILE *video_dump;
     char  video_dump_path[SYNCN_STR_MAX + 32];
     syncn_video *video;
+    syncn_h264_tap *h264_tap;
 
     /* Idle preview: when to next open one. 0 means as soon as we are idle. */
     uint64_t next_preview_ms;
@@ -117,11 +121,12 @@ static void publish_state(syncn_call *c)
         return;
 
     const char *door = door_address(c);
+    const char *ended = (c->state == SYNCN_CALL_IDLE) ? c->ended_reason : NULL;
     char line[512];
     snprintf(line, sizeof line,
              "{\"event\":\"state\",\"state\":\"%s\",\"door\":\"%s\","
              "\"muted\":%s,\"audio\":%s,\"video_frames\":%llu,\"preview_auto\":%s,"
-             "\"live_view\":%s,\"answered_by\":\"%s\"}",
+             "\"live_view\":%s,\"answered_by\":\"%s\"%s%s%s}",
              syncn_call_state_name(c->state),
              door ? door : "",
              (c->audio && syncn_audio_muted(c->audio)) ? "true" : "false",
@@ -129,8 +134,13 @@ static void publish_state(syncn_call *c)
              (unsigned long long)c->video_frames,
              c->preview_is_auto ? "true" : "false",
              c->cfg.video_idle_preview ? "true" : "false",
-             c->owner == OWNER_PANEL ? "panel" : c->owner == OWNER_REMOTE ? "remote" : "");
+             c->owner == OWNER_PANEL ? "panel" : c->owner == OWNER_REMOTE ? "remote" : "",
+             ended ? ",\"ended_reason\":\"" : "",
+             ended ? ended : "",
+             ended ? "\"" : "");
     syncn_ipc_broadcast(c->ipc, line);
+    if (c->state == SYNCN_CALL_IDLE)
+        c->ended_reason = NULL;
 }
 
 static void set_state(syncn_call *c, syncn_call_state s)
@@ -451,15 +461,25 @@ static void schedule_start_talk(syncn_call *c, bool immediate)
 
 /* ------------------------------------------------------------- teardown ---- */
 
-static void teardown(syncn_call *c, const char *why)
+static void teardown(syncn_call *c, const char *why, const char *default_reason)
 {
     if (c->state == SYNCN_CALL_IDLE && !c->conn) {
         c->owner = OWNER_NONE;
+        c->end_reason = NULL;
+        c->ended_reason = NULL;
         c->talk_refused_logged = false;
         atomic_store_explicit(&c->remote_exclusive, false, memory_order_release);
         syncn_ipc_clear_remote_owner(c->ipc);
         return;
     }
+
+    const bool was_call = (c->state == SYNCN_CALL_RINGING ||
+                           c->state == SYNCN_CALL_CONNECTING ||
+                           c->state == SYNCN_CALL_CONNECTED);
+    const char *ended = NULL;
+    if (was_call && default_reason)
+        ended = c->end_reason ? c->end_reason : default_reason;
+    c->end_reason = NULL;
 
     syncn_fanout_end(c->fanout); /* fanout */
     LOG_INFO("call: tearing down (%s)", why);
@@ -510,6 +530,7 @@ static void teardown(syncn_call *c, const char *why)
     c->audio_retry_count = 0;
     stop_video_pipeline(c);
     close_video_dump(c);
+    syncn_h264_tap_reset_stream(c->h264_tap);
     c->video_frames = 0;
     c->video_bytes  = 0;
 
@@ -520,7 +541,9 @@ static void teardown(syncn_call *c, const char *why)
     c->relay_ended = false; c->relay_end_due = 0; /* fanout */
     c->start_talk_sent = false;
     c->audio_failed    = false;
+    c->ended_reason = ended;
     set_state(c, SYNCN_CALL_IDLE);
+    c->ended_reason = NULL;
 }
 
 /* ---------------------------------------------------- connection callbacks --- */
@@ -565,6 +588,8 @@ static void cb_control(syncn_inbound_cmd cmd, const char *raw, size_t len, void 
 
     case SYNCN_IN_HANGUP:
         LOG_INFO("call: the door hung up");
+        if (!c->end_reason)
+            c->end_reason = (c->state == SYNCN_CALL_RINGING) ? "timeout" : "door-hangup";
         c->relay_ended = true; /* fanout: parser still owns c->conn */
         break;
 
@@ -603,6 +628,9 @@ static void cb_video(const uint8_t *nal, size_t len, void *user)
 
     if (c->video)
         syncn_video_feed(c->video, nal, len);
+
+    if (c->h264_tap)
+        syncn_h264_tap_feed(c->h264_tap, nal, len);
 }
 
 static void cb_closed(const char *reason, void *user)
@@ -732,17 +760,25 @@ static void syncn_call_answer_remote(syncn_call *c)
     set_state(c, SYNCN_CALL_CONNECTED);
 }
 
-void syncn_call_hangup(syncn_call *c)
+static void call_hangup_with_reason(syncn_call *c, const char *reason)
 {
     if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) > 0) return; /* fanout */
     if (c->state == SYNCN_CALL_IDLE) {
         LOG_WARN("call: no call in progress");
         return;
     }
+    if (!c->end_reason)
+        c->end_reason = reason;
     if (c->conn)
         syncn_conn_send_command(c->conn, SYNCN_OUT_HANGUP);
     c->relay_ended = true; /* fanout: flush terminal command before close */
     syncn_fanout_end(c->fanout);
+}
+
+void syncn_call_hangup(syncn_call *c)
+{
+    if (syncn_fanout_active(c->fanout) && syncn_fanout_winner(c->fanout) > 0) return; /* fanout */
+    call_hangup_with_reason(c, "panel-hangup");
 }
 
 void syncn_call_unlock(syncn_call *c)
@@ -824,7 +860,7 @@ static void ipc_command(const syncn_ipc_message *msg, void *user)
     case SYNCN_IPC_CMD_REMOTE_GONE:
         if (c->owner == OWNER_REMOTE) {
             LOG_INFO("call: remote answerer left, hanging up");
-            syncn_call_hangup(c);
+            call_hangup_with_reason(c, "remote-left");
         }
         break;
     case SYNCN_IPC_CMD_CALL:          syncn_call_dial(c);    break;
@@ -836,7 +872,12 @@ static void ipc_command(const syncn_ipc_message *msg, void *user)
     case SYNCN_IPC_CMD_PREVIEW_STOP:
         /* Reject, hang up and stop-preview are the same wire action: tell the
          * door we are done and tear the connection down. */
-        syncn_call_hangup(c);
+        if (msg->cmd == SYNCN_IPC_CMD_HANGUP &&
+            c->owner == OWNER_REMOTE && c->ipc &&
+            msg->client_index == syncn_ipc_remote_owner(c->ipc))
+            call_hangup_with_reason(c, "remote-hangup");
+        else
+            syncn_call_hangup(c);
         break;
 
     case SYNCN_IPC_CMD_SET_MUTE:
@@ -979,6 +1020,9 @@ syncn_call *syncn_call_create(const syncn_config *cfg)
     else
         syncn_ipc_set_disconnect_handler(c->ipc, cb_ui_gone);
 
+    if (c->cfg.video_h264_tap[0])
+        c->h264_tap = syncn_h264_tap_start(c->cfg.video_h264_tap);
+
     /* fanout: discovery lifecycle stays with the call owner. */
     if (cfg->panels_enabled) {
         syncn_peers_start(cfg);
@@ -991,11 +1035,12 @@ void syncn_call_destroy(syncn_call *c)
 {
     if (!c)
         return;
-    teardown(c, "shutting down");
+    teardown(c, "shutting down", NULL);
     if (c->listen_fd >= 0)
         close(c->listen_fd);
     syncn_fanout_destroy(c->fanout); /* fanout */
     if (c->cfg.panels_enabled) syncn_peers_stop(); /* fanout */
+    syncn_h264_tap_stop(c->h264_tap);
     syncn_ipc_stop(c->ipc);
     syncn_responder_stop(c->responder);
     free(c);
@@ -1046,7 +1091,7 @@ static void accept_pending(syncn_call *c)
              * connection, which then rings exactly as it would from idle.
              */
             LOG_INFO("call: door connected from %s during a preview — ending the preview to take the call", ip);
-            teardown(c, "call arriving during preview");
+            teardown(c, "call arriving during preview", NULL);
             c->next_preview_ms = 0;
         }
 
@@ -1199,7 +1244,7 @@ void syncn_call_run(syncn_call *c, bool interactive)
                  "m=mute  s=stats  q=quit");
 
     while (c->running) {
-        struct pollfd pfd[8 + SYNCN_IPC_MAX_CLIENTS];
+        struct pollfd pfd[12 + SYNCN_IPC_MAX_CLIENTS];
         int n = 0;
 
         const int idx_listen = n;
@@ -1231,6 +1276,11 @@ void syncn_call_run(syncn_call *c, bool interactive)
                                              (int)(sizeof pfd / sizeof pfd[0]) - n);
         n += n_ipc;
 
+        const int idx_tap = n;
+        const int n_tap = syncn_h264_tap_poll_fds(c->h264_tap, pfd + n,
+                                                  (int)(sizeof pfd / sizeof pfd[0]) - n);
+        n += n_tap;
+
         /* Short timeout: the StartTalk deadline is a one-second target and the
          * outbox needs draining promptly. */
         const int pr = poll(pfd, (nfds_t)n, 20);
@@ -1249,11 +1299,15 @@ void syncn_call_run(syncn_call *c, bool interactive)
 
         if (idx_conn >= 0 && pfd[idx_conn].revents) {
             if (!syncn_conn_handle(c->conn, pfd[idx_conn].revents))
-                teardown(c, "connection lost");
+                teardown(c, "connection lost",
+                         c->state == SYNCN_CALL_RINGING ? "timeout" : "door-hangup");
         }
 
         if (n_ipc > 0)
             syncn_ipc_handle(c->ipc, pfd + idx_ipc, n_ipc);
+
+        if (n_tap > 0)
+            syncn_h264_tap_handle(c->h264_tap, pfd + idx_tap, n_tap);
 
         if (idx_stdin >= 0 && (pfd[idx_stdin].revents & POLLIN)) {
             char buf[64];
@@ -1275,7 +1329,8 @@ void syncn_call_run(syncn_call *c, bool interactive)
             if (!c->relay_end_due) c->relay_end_due = syncn_now_ms() + 1000;
             syncn_conn_stats st; syncn_conn_get_stats(c->conn, &st);
             if (!st.outbox_depth || syncn_now_ms() >= c->relay_end_due)
-                teardown(c, "remote hangup");
+                teardown(c, "remote hangup",
+                         c->state == SYNCN_CALL_RINGING ? "timeout" : "door-hangup");
         }
 
         /*
@@ -1292,7 +1347,7 @@ void syncn_call_run(syncn_call *c, bool interactive)
 
         /* The send-stuck detector. */
         if (c->conn && !syncn_conn_tick(c->conn))
-            teardown(c, "send stalled");
+            teardown(c, "send stalled", "door-hangup");
 
         /* StartTalk, once the delay has elapsed. */
         if (c->conn && !c->start_talk_sent && c->start_talk_due_ms &&
@@ -1357,5 +1412,5 @@ void syncn_call_run(syncn_call *c, bool interactive)
         }
     }
 
-    teardown(c, "stopping");
+    teardown(c, "stopping", NULL);
 }

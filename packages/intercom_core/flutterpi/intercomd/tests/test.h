@@ -66,6 +66,7 @@ void suite_gate_active(void);
 void suite_video_proto(void);
 void suite_ringer(void);
 void suite_audio_tap(void);
+void suite_h264_tap(void);
 void suite_remote_answer(void);
 void suite_video(void);   /* built into its own binary, see video_main.c */
 
