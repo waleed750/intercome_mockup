@@ -27,6 +27,18 @@ typedef struct {
     /* Port we listen on. Same as door_port in the field; separable so both ends
      * can be run on one machine for testing. */
     int  listen_port;
+    /* direct: the door's own protocol. sip: only the SIP server, nothing of the
+     * direct protocol listens. both: rings from either, for the change-over;
+     * calls we start use SIP while it is connected. */
+    char door_type[16];
+
+    /* [sip] — this panel's phone on its own SIP server */
+    char sip_server[64];
+    int  sip_port;
+    char sip_user[32];
+    char sip_door[32];
+    char sip_secrets[SYNCN_STR_MAX];   /* file with PANEL_PASSWORD=...  */
+    char sip_unlock_digits[8];
 
     /* [panel] — blank alias/serial are filled in at startup */
     char alias[SYNCN_STR_MAX];

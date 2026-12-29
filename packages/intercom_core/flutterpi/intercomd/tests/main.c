@@ -6,6 +6,7 @@ const char *syncn_current_suite = "";
 
 void suite_peers(void);
 void suite_fanout(void);
+void suite_sip_proto(void);
 
 int main(void)
 {
@@ -34,6 +35,7 @@ int main(void)
     suite_audio_tap();
     suite_h264_tap();
     suite_remote_answer();
+    suite_sip_proto();
 
     printf("\n%d checks, %d failed\n", syncn_tests_run, syncn_tests_failed);
     return syncn_tests_failed == 0 ? 0 : 1;

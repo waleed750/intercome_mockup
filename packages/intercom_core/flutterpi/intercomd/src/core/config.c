@@ -26,6 +26,13 @@ void syncn_config_defaults(syncn_config *cfg)
 
     cfg->door_port   = SYNCN_CALL_PORT;
     cfg->listen_port = SYNCN_CALL_PORT;
+    copy(cfg->door_type, sizeof cfg->door_type, "direct");
+    copy(cfg->sip_server, sizeof cfg->sip_server, "127.0.0.1");
+    cfg->sip_port = 5060;
+    copy(cfg->sip_user, sizeof cfg->sip_user, "101");
+    copy(cfg->sip_door, sizeof cfg->sip_door, "100");
+    copy(cfg->sip_secrets, sizeof cfg->sip_secrets, "/userdata/syncn-panel/config/sip/sip-secrets");
+    copy(cfg->sip_unlock_digits, sizeof cfg->sip_unlock_digits, "1");
     copy(cfg->appid,    sizeof cfg->appid,    SYNCN_DEFAULT_APPID);
     copy(cfg->group_ip, sizeof cfg->group_ip, SYNCN_DEFAULT_GROUP_IP);
 
@@ -162,6 +169,17 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
         else if (MATCH("panels", "iface")) copy(cfg->panels_iface, sizeof cfg->panels_iface, val);
         else if      (MATCH("door",  "address"))          copy(cfg->door_address, sizeof cfg->door_address, val);
         else if (MATCH("door",  "port"))             cfg->door_port = atoi(val);
+        else if (MATCH("door",  "type")) {
+            if (!strcmp(val, "direct") || !strcmp(val, "sip") || !strcmp(val, "both"))
+                copy(cfg->door_type, sizeof cfg->door_type, val);
+            else LOG_WARN("config: [door] type = %s is not direct, sip or both; keeping %s", val, cfg->door_type);
+        }
+        else if (MATCH("sip",   "server"))           copy(cfg->sip_server, sizeof cfg->sip_server, val);
+        else if (MATCH("sip",   "port"))             cfg->sip_port = atoi(val);
+        else if (MATCH("sip",   "user"))             copy(cfg->sip_user, sizeof cfg->sip_user, val);
+        else if (MATCH("sip",   "door"))             copy(cfg->sip_door, sizeof cfg->sip_door, val);
+        else if (MATCH("sip",   "secrets"))          copy(cfg->sip_secrets, sizeof cfg->sip_secrets, val);
+        else if (MATCH("sip",   "unlock_digits"))    copy(cfg->sip_unlock_digits, sizeof cfg->sip_unlock_digits, val);
         else if (MATCH("door",  "listen_port"))      cfg->listen_port = atoi(val);
         else if (MATCH("panel", "alias"))            copy(cfg->alias,    sizeof cfg->alias,    val);
         else if (MATCH("panel", "serial"))           copy(cfg->serial,   sizeof cfg->serial,   val);
@@ -250,6 +268,9 @@ bool syncn_config_load(syncn_config *cfg, const char *path)
 
 void syncn_config_log(const syncn_config *cfg)
 {
+    if (strcmp(cfg->door_type, "direct") != 0)
+        LOG_INFO("config: door type=%s  sip server=%s:%d user=%s door=%s", cfg->door_type,
+                 cfg->sip_server, cfg->sip_port, cfg->sip_user, cfg->sip_door);
     LOG_INFO("config: door=%s:%d  alias=%s  serial=%s",
              cfg->door_address[0] ? cfg->door_address : "(learn from discovery)",
              cfg->door_port,

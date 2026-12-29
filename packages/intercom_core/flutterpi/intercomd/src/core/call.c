@@ -3,6 +3,7 @@
 #include "syncn/audio.h"
 #include "syncn/ipc.h"
 #include "syncn/net.h"
+#include "syncn/sip.h"
 #include "syncn/util.h"
 #include "syncn/video.h"
 #include "syncn/h264_tap.h"
@@ -50,6 +51,8 @@ struct syncn_call {
     syncn_responder *responder;
     syncn_ipc *ipc;
     syncn_conn *conn;
+    syncn_sip *sip;            /* NULL unless [door] type is sip or both */
+    uint64_t next_sip_ms;      /* when to look for the password file again */
     syncn_fanout *fanout; /* fanout */
     uint64_t relay_end_due; /* fanout */
     bool relay_ended; /* fanout: defer teardown until outside parser callbacks */
@@ -667,6 +670,8 @@ static const syncn_conn_callbacks CONN_CB = {
 
 static const char *door_address(const syncn_call *c)
 {
+    if (!strcmp(c->cfg.door_type, "sip"))
+        return "SIP";
     /* fanout: effective address follows the elected master in memory. */
     if (c->cfg.panels_enabled && syncn_peers_role() == 2)
         return syncn_peers_master_ip();
@@ -675,6 +680,16 @@ static const char *door_address(const syncn_call *c)
     if (c->learned_door[0])
         return c->learned_door;
     return NULL;
+}
+
+/* A connection to the door, whichever kind it is. */
+static syncn_conn *open_door_link(syncn_call *c, const char *addr)
+{
+    if (c->sip && (!strcmp(c->cfg.door_type, "sip") || syncn_sip_registered(c->sip))) {
+        const int fd = syncn_sip_dial(c->sip);
+        return fd < 0 ? NULL : syncn_conn_adopt(fd, "the SIP door", &CONN_CB, c);
+    }
+    return syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
 }
 
 bool syncn_call_dial(syncn_call *c)
@@ -705,7 +720,7 @@ bool syncn_call_dial(syncn_call *c)
         return false;
     }
 
-    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    c->conn = open_door_link(c, addr);
     if (!c->conn)
         return false;
 
@@ -731,7 +746,7 @@ bool syncn_call_preview(syncn_call *c)
         return false;
     }
 
-    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    c->conn = open_door_link(c, addr);
     if (!c->conn)
         return false;
 
@@ -777,7 +792,7 @@ static bool syncn_call_preview_remote(syncn_call *c)
         return false;
     }
 
-    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    c->conn = open_door_link(c, addr);
     if (!c->conn) {
         syncn_ipc_clear_remote_owner(c->ipc);
         syncn_ipc_broadcast(c->ipc, "{\"event\":\"preview_refused\",\"reason\":\"dial failed\"}");
@@ -827,7 +842,7 @@ static bool syncn_call_dial_remote(syncn_call *c)
         return false;
     }
 
-    c->conn = syncn_conn_dial(addr, c->cfg.door_port, 5000, &CONN_CB, c);
+    c->conn = open_door_link(c, addr);
     if (!c->conn) {
         syncn_ipc_clear_remote_owner(c->ipc);
         syncn_ipc_broadcast(c->ipc, "{\"event\":\"answer_refused\",\"reason\":\"dial failed\"}");
@@ -928,6 +943,10 @@ void syncn_call_unlock(syncn_call *c)
      * connection, send the handshake then OpenDoor, and close. It never enters
      * the call state machine — this is a fire-and-forget command.
      */
+    if (c->sip && (!strcmp(c->cfg.door_type, "sip") || syncn_sip_registered(c->sip))) {
+        syncn_sip_unlock(c->sip);
+        return;
+    }
     const char *addr = door_address(c);
     if (!addr) {
         LOG_ERR("call: no door address to unlock");
@@ -1096,6 +1115,43 @@ static bool relay_to_door(void *u, syncn_channel ch, const void *p, size_t n)
 
 /* ------------------------------------------------------------- lifecycle --- */
 
+/* The panel's own SIP password: PANEL_PASSWORD=... in a private file. */
+static bool sip_password(const char *path, char *out, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    char line[256];
+    bool ok = false;
+    while (!ok && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!strncmp(line, "PANEL_PASSWORD=", 15) && line[15])
+            ok = (size_t)snprintf(out, cap, "%s", line + 15) < cap;
+    }
+    fclose(f);
+    return ok;
+}
+
+static void sip_start(syncn_call *c)
+{
+    syncn_sip_config sc;
+    memset(&sc, 0, sizeof sc);
+    snprintf(sc.server, sizeof sc.server, "%s", c->cfg.sip_server);
+    snprintf(sc.user, sizeof sc.user, "%s", c->cfg.sip_user);
+    snprintf(sc.door, sizeof sc.door, "%s", c->cfg.sip_door);
+    snprintf(sc.unlock_digits, sizeof sc.unlock_digits, "%s", c->cfg.sip_unlock_digits);
+    sc.port = c->cfg.sip_port;
+    if (!sip_password(c->cfg.sip_secrets, sc.password, sizeof sc.password)) {
+        /* A new panel makes the file after we start: keep looking. */
+        if (!c->next_sip_ms)
+            LOG_WARN("sip: no PANEL_PASSWORD in %s yet; the SIP door cannot ring this panel", c->cfg.sip_secrets);
+        c->next_sip_ms = syncn_now_ms() + 5000;
+        return;
+    }
+    c->sip = syncn_sip_start(&sc);
+    memset(&sc, 0, sizeof sc);
+}
+
 syncn_call *syncn_call_create(const syncn_config *cfg)
 {
     syncn_call *c = calloc(1, sizeof *c);
@@ -1137,15 +1193,20 @@ syncn_call *syncn_call_create(const syncn_config *cfg)
         LOG_WARN("call: no local IPv4 found — the discovery reply will omit ip/localIp");
     }
 
-    c->listen_fd = syncn_listen_tcp(c->cfg.listen_port ? c->cfg.listen_port : c->cfg.door_port);
-    if (c->listen_fd < 0) {
-        free(c);
-        return NULL;
-    }
+    c->listen_fd = -1;
+    if (strcmp(c->cfg.door_type, "sip") != 0) {
+        c->listen_fd = syncn_listen_tcp(c->cfg.listen_port ? c->cfg.listen_port : c->cfg.door_port);
+        if (c->listen_fd < 0) {
+            free(c);
+            return NULL;
+        }
 
-    c->responder = syncn_responder_start(&c->info);
-    if (!c->responder)
-        LOG_WARN("call: discovery responder unavailable — the door may not find us");
+        c->responder = syncn_responder_start(&c->info);
+        if (!c->responder)
+            LOG_WARN("call: discovery responder unavailable — the door may not find us");
+    }
+    if (strcmp(c->cfg.door_type, "direct") != 0)
+        sip_start(c);
 
     /* Not fatal: with no control socket the daemon still takes calls, it just
      * has no user interface attached. SYNCN_IPC_PATH exists for the test
@@ -1177,6 +1238,7 @@ void syncn_call_destroy(syncn_call *c)
     teardown(c, "shutting down", NULL);
     if (c->listen_fd >= 0)
         close(c->listen_fd);
+    syncn_sip_stop(c->sip);
     syncn_fanout_destroy(c->fanout); /* fanout */
     if (c->cfg.panels_enabled) syncn_peers_stop(); /* fanout */
     syncn_h264_tap_stop(c->h264_tap);
@@ -1186,6 +1248,32 @@ void syncn_call_destroy(syncn_call *c)
 }
 
 void syncn_call_stop(syncn_call *c) { if (c) c->running = false; }
+
+/* The SIP door calls. Same rules as a direct one: it ends a preview, and is
+ * told "busy" during a call. */
+static void accept_sip(syncn_call *c)
+{
+    int fd;
+    while ((fd = syncn_sip_take_incoming(c->sip)) >= 0) {
+        if (c->conn && c->state == SYNCN_CALL_PREVIEW) {
+            LOG_INFO("call: the SIP door calls during a preview — ending the preview to take the call");
+            teardown(c, "call arriving during preview", NULL);
+            c->next_preview_ms = 0;
+        }
+        if (c->conn) {
+            uint8_t buf[128];
+            const size_t n = syncn_command_frame(SYNCN_OUT_DEVICE_BUSY, buf, sizeof buf);
+            send(fd, buf, n, MSG_NOSIGNAL);
+            close(fd);
+            continue;
+        }
+        c->conn = syncn_conn_adopt(fd, "the SIP door", &CONN_CB, c);
+        syncn_peer_t followers[SYNCN_FANOUT_MAX];
+        const int count = c->cfg.panels_enabled ? syncn_peers_followers(followers, SYNCN_FANOUT_MAX) : 0;
+        if (c->conn && c->fanout && syncn_peers_role() == 1)
+            syncn_fanout_begin(c->fanout, followers, count, c->cfg.listen_port ? c->cfg.listen_port : c->cfg.door_port);
+    }
+}
 
 static void accept_pending(syncn_call *c)
 {
@@ -1389,6 +1477,13 @@ void syncn_call_run(syncn_call *c, bool interactive)
         const int idx_listen = n;
         pfd[n].fd = c->listen_fd; pfd[n].events = POLLIN; pfd[n].revents = 0; n++;
 
+        int idx_sip = -1;
+        if (c->sip) {
+            idx_sip = n;
+            pfd[n].fd = syncn_sip_incoming_fd(c->sip);
+            pfd[n].events = POLLIN; pfd[n].revents = 0; n++;
+        }
+
         int idx_resp = -1;
         if (c->responder) {
             idx_resp = n;
@@ -1420,6 +1515,9 @@ void syncn_call_run(syncn_call *c, bool interactive)
                                                   (int)(sizeof pfd / sizeof pfd[0]) - n);
         n += n_tap;
 
+        if (!c->sip && c->next_sip_ms && syncn_now_ms() >= c->next_sip_ms)
+            sip_start(c);
+
         /* Short timeout: the StartTalk deadline is a one-second target and the
          * outbox needs draining promptly. */
         const int pr = poll(pfd, (nfds_t)n, 20);
@@ -1432,6 +1530,9 @@ void syncn_call_run(syncn_call *c, bool interactive)
 
         if (pfd[idx_listen].revents & POLLIN)
             accept_pending(c);
+
+        if (idx_sip >= 0 && (pfd[idx_sip].revents & POLLIN))
+            accept_sip(c);
 
         if (idx_resp >= 0 && (pfd[idx_resp].revents & POLLIN))
             syncn_responder_handle(c->responder, c->learned_door, sizeof c->learned_door);

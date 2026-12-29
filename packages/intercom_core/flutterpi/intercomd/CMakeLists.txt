@@ -33,12 +33,15 @@ add_library(syncn_protocol STATIC
     src/video/dmabuf.c
     src/video/framepool.c
     src/net/ipc.c
+    src/net/sip_proto.c
+    src/net/sip.c
     src/util/util.c
     src/audio/ringer_synth.c
     src/audio/talkbuf.c
 )
 target_include_directories(syncn_protocol PUBLIC include)
-target_link_libraries(syncn_protocol PUBLIC PkgConfig::CJSON m)
+target_compile_definitions(syncn_protocol PRIVATE _GNU_SOURCE)
+target_link_libraries(syncn_protocol PUBLIC PkgConfig::CJSON m pthread)
 
 # ------------------------------------------------------------- daemon --------
 # Needs real devices, so it is optional: the protocol library and simulator
@@ -179,6 +182,7 @@ add_executable(syncn_tests
     tests/test_audio_tap.c
     tests/test_h264_tap.c
     tests/test_remote_answer.c
+    tests/test_sip_proto.c
     src/core/call.c
     src/net/net.c
 )
