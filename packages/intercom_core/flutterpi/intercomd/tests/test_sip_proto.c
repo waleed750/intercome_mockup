@@ -241,6 +241,13 @@ static void media_to_panel(int fd, int port, const uint8_t *p, size_t n)
     sendto(fd, p, n, 0, (struct sockaddr *)&a, sizeof a);
 }
 
+static void video(int port, uint8_t seq, int ts, bool marker, const char *nal, size_t n)
+{
+    uint8_t p[64] = { 0x80, (uint8_t)(99 | (marker ? 0x80 : 0)), 0, seq, 0, 0, (uint8_t)(ts >> 8), (uint8_t)ts, 0, 0, 0, 5 };
+    memcpy(p + 12, nal, n);
+    media_to_panel(g_vid, port, p, 12 + n);
+}
+
 /* True once an end-of-digit packet for "1" arrived on the sound stream. */
 static bool digit_one(void)
 {
@@ -307,11 +314,24 @@ static void call_tests(void)
     media_to_panel(g_rtp, mine.audio_port, rtp, sizeof rtp);
     CHECK_EQ_INT(link_frame_in(link, b, sizeof b, &n), SYNCN_CH_AUDIO);
     CHECK(n == 160 && b[0] == 0x99);
-    uint8_t vid[] = { 0x80, 99, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0x65, 0x11, 0x22 };
-    media_to_panel(g_vid, mine.video_port, vid, sizeof vid);
+    /* Headers and two slices of one picture reach the decoder as one frame. */
+    video(mine.video_port, 1, 100, false, "\x67\x42", 2);
+    video(mine.video_port, 2, 100, false, "\x68\xce", 2);
+    video(mine.video_port, 3, 100, false, "\x65\x88", 2);
+    video(mine.video_port, 4, 100, true,  "\x65\x11", 2);
     CHECK_EQ_INT(link_frame_in(link, b, sizeof b, &n), SYNCN_CH_VIDEO);
-    CHECK_EQ_INT(n, 7);
-    CHECK_EQ_MEM(b, "\0\0\0\1\x65\x11\x22", 7);
+    CHECK_EQ_INT(n, 24);
+    CHECK_EQ_MEM(b, "\0\0\0\1\x67\x42\0\0\0\1\x68\xce\0\0\0\1\x65\x88\0\0\0\1\x65\x11", 24);
+    /* A door that marks every slice: noticed once, then cut by its clock. */
+    video(mine.video_port, 5, 200, true, "\x41\x01", 2);
+    video(mine.video_port, 6, 200, true, "\x41\x02", 2);
+    video(mine.video_port, 7, 300, true, "\x41\x03", 2);
+    video(mine.video_port, 8, 300, true, "\x41\x04", 2);
+    video(mine.video_port, 9, 400, true, "\x41\x05", 2);
+    CHECK(link_frame_in(link, b, sizeof b, &n) == SYNCN_CH_VIDEO && n == 6);
+    CHECK(link_frame_in(link, b, sizeof b, &n) == SYNCN_CH_VIDEO && n == 6);
+    CHECK(link_frame_in(link, b, sizeof b, &n) == SYNCN_CH_VIDEO && n == 12);
+    CHECK_EQ_MEM(b, "\0\0\0\1\x41\x03\0\0\0\1\x41\x04", 12);
 
     uint8_t f[SYNCN_FRAME_HEADER_SIZE + 160];
     syncn_frame_write_header(f, SYNCN_CH_AUDIO, 160);

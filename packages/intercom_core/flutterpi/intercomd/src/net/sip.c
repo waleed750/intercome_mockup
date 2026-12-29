@@ -72,6 +72,17 @@ typedef struct {
     uint8_t a_part[SYNCN_AUDIO_FRAME_BYTES];
     size_t  a_part_len;
     syncn_h264_rtp unpack;
+    /* The picture being collected. Everything behind the link expects one whole
+     * picture per frame, headers included; this door sends dozens of slices. */
+    uint8_t *au;
+    size_t  au_len, au_cap;
+    uint32_t au_ts;
+    bool    au_slices, au_key;      /* has picture data / starts a new chain */
+    bool    marker_lies;            /* it is set before the picture ends    */
+    uint32_t cut_ts;                /* the picture last ended by a marker   */
+    bool    cut;
+    uint32_t a_ssrc_in;
+    uint64_t rx_other, rx_late, pictures;
     uint64_t rx_audio, rx_video, tx_audio;
 
     /* digits */
@@ -221,6 +232,36 @@ static bool media_open(session *s)
     return false;
 }
 
+static void picture_add(session *s, const uint8_t *nal, size_t len)
+{
+    if (s->au_len + len > 1024 * 1024) { s->au_len = 0; s->au_slices = s->au_key = false; return; }
+    if (s->au_len + len > s->au_cap) {
+        const size_t cap = (s->au_len + len) * 2;
+        uint8_t *nb = realloc(s->au, cap);
+        if (!nb) return;
+        s->au = nb;
+        s->au_cap = cap;
+    }
+    memcpy(s->au + s->au_len, nal, len);
+    s->au_len += len;
+}
+
+/* The picture is complete. Headers alone wait for the picture they describe. */
+static void picture_out(session *s)
+{
+    if (!s->au_slices)
+        return;
+    if (s->au_key && !s->have_key) {
+        s->have_key = true;
+        LOG_INFO("sip: first full picture %llu ms after the answer",
+                 (unsigned long long)(syncn_now_ms() - s->since));
+    }
+    s->pictures++;
+    link_frame(s, SYNCN_CH_VIDEO, s->au, s->au_len);
+    s->au_len = 0;
+    s->au_slices = s->au_key = false;
+}
+
 static void media_to(session *s)
 {
     struct sockaddr_in a = { .sin_family = AF_INET };
@@ -232,13 +273,8 @@ static void media_to(session *s)
 
     uint8_t sets[600];
     const size_t n = syncn_sdp_sprop(s->sdp.video_fmtp, sets, sizeof sets);
-    /* One frame per NAL, as from the direct door. */
-    for (size_t i = 0; i < n; ) {
-        size_t j = i + 4;
-        while (j < n && !(j + 4 <= n && !memcmp(sets + j, "\0\0\0\1", 4))) j++;
-        link_frame(s, SYNCN_CH_VIDEO, sets + i, j - i);
-        i = j;
-    }
+    if (n && !s->have_key)
+        picture_add(s, sets, n);
 }
 
 static void rtp_out(session *s, int pt, bool marker, uint32_t ts, const uint8_t *p, size_t len)
@@ -346,12 +382,16 @@ static void picture_tick(session *s, uint64_t now)
 static void on_nal(const uint8_t *nal, size_t len, void *user)
 {
     session *s = user;
-    if (len > 4 && (nal[4] & 0x1f) == 5 && !s->have_key) {
-        s->have_key = true;
-        LOG_INFO("sip: first full picture %llu ms after the answer",
-                 (unsigned long long)(syncn_now_ms() - s->since));
+    const int type = len > 4 ? nal[4] & 0x1f : 0;
+    if (type >= 1 && type <= 5) {
+        if (s->cut && s->cut_ts == s->au_ts && !s->marker_lies) {
+            s->marker_lies = true;
+            LOG_INFO("sip: the door marks the end of a picture too early; using its clock instead");
+        }
+        s->au_slices = true;
+        if (type == 5) s->au_key = true;
     }
-    link_frame(s, SYNCN_CH_VIDEO, nal, len);
+    picture_add(s, nal, len);
 }
 
 static void rtp_in(session *s, int fd, bool video)
@@ -381,14 +421,27 @@ static void rtp_in(session *s, int fd, bool video)
             s->v_seen = true;
             s->v_ssrc_theirs = ssrc;
             s->rx_video++;
+            const uint32_t ts = (uint32_t)b[4] << 24 | (uint32_t)b[5] << 16 | (uint32_t)b[6] << 8 | b[7];
+            if (ts != s->au_ts) {
+                picture_out(s);
+                s->au_ts = ts;
+                s->cut = false;
+            }
             syncn_h264_rtp_feed(&s->unpack, seq, p, len, on_nal, s);
+            if ((b[1] & 0x80) && s->au_slices && !s->marker_lies) {
+                picture_out(s);
+                s->cut = true;
+                s->cut_ts = ts;
+            }
             continue;
         }
-        if (pt != 8 && pt != 0) continue;
         s->last_rx = syncn_now_ms();
+        if (pt != 8 && pt != 0) { s->rx_other++; continue; }
+        if (ssrc != s->a_ssrc_in) s->a_have_seq = false;
+        s->a_ssrc_in = ssrc;
         if (s->a_have_seq) {
             const int16_t step = (int16_t)(seq - s->a_seq_in);
-            if (step <= 0 && step > -100) continue;     /* repeated or late */
+            if (step <= 0 && step > -100) { s->rx_late++; continue; }   /* repeated or late */
         }
         s->a_have_seq = true;
         s->a_seq_in = seq;
@@ -464,15 +517,16 @@ static void session_free(session *s)
 {
     link_end(s);
     if (s->rx_audio || s->rx_video || s->tx_audio)
-        LOG_INFO("sip: media: sound in=%llu out=%llu, video in=%llu packets, %llu pictures parts, %llu gaps",
-                 (unsigned long long)s->rx_audio, (unsigned long long)s->tx_audio,
-                 (unsigned long long)s->rx_video, (unsigned long long)s->unpack.nals,
-                 (unsigned long long)s->unpack.gaps);
+        LOG_INFO("sip: media: sound in=%llu (late=%llu other=%llu) out=%llu, video in=%llu packets, %llu parts, %llu pictures, %llu gaps",
+                 (unsigned long long)s->rx_audio, (unsigned long long)s->rx_late, (unsigned long long)s->rx_other,
+                 (unsigned long long)s->tx_audio, (unsigned long long)s->rx_video, (unsigned long long)s->unpack.nals,
+                 (unsigned long long)s->pictures, (unsigned long long)s->unpack.gaps);
     media_close(s);
     repeat_stop(s);
     syncn_h264_rtp_free(&s->unpack);
     syncn_parser_free(s->parser);
     free(s->out);
+    free(s->au);
     free(s->invite);
     memset(s, 0, sizeof *s);
 }
