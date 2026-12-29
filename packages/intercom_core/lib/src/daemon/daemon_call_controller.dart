@@ -83,6 +83,7 @@ final class DaemonCallController extends ChangeNotifier {
 
   Future<void> shutdown() async {
     _shutdown = true;
+    _pictureHold?.cancel();
     _client.removeListener(_onDaemonStateChanged);
     await _stopVideoIfActive();
     _client.dispose();
@@ -189,6 +190,26 @@ final class DaemonCallController extends ChangeNotifier {
     }));
   }
 
+  /// How long the last picture stays on screen after the video stopped: long
+  /// enough to bridge live view -> ringing -> call -> live view without a black
+  /// screen, short enough that a dead picture never looks live.
+  static const pictureHold = Duration(seconds: 4);
+  Timer? _pictureHold;
+
+  void _holdLastPicture() {
+    _pictureHold?.cancel();
+    if (_shutdown) return;
+    _pictureHold = Timer(pictureHold, () {
+      _videoLifecycle = _videoLifecycle.then((_) async {
+        if (_shutdown) return;
+        await _video.forget();
+        _setState(_state.copyWith(hasVideoFrames: _video.textureId != null));
+      }).catchError((Object error) {
+        debugPrint('intercom video forget failed: $error');
+      });
+    });
+  }
+
   /// Platform-channel stop/start calls must never overlap. The old code
   /// launched them with `unawaited`, so a quick idle -> ringing -> connected
   /// sequence could execute `start` before the previous `stop` had released
@@ -206,6 +227,7 @@ final class DaemonCallController extends ChangeNotifier {
           await _video.stop();
           _videoActiveForPhase = false;
           _videoActivePhase = null;
+          _holdLastPicture();
         }
         return;
       }
@@ -214,6 +236,7 @@ final class DaemonCallController extends ChangeNotifier {
         await _video.stop();
         _videoActiveForPhase = false;
         _videoActivePhase = null;
+        _holdLastPicture();
       }
       if (!_videoActiveForPhase) {
         await _video.start();

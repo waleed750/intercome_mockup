@@ -26,8 +26,17 @@ final class IntercomdVideo {
     return _textureId ?? -1;
   }
 
+  /// Stops the video. The last picture stays in the texture (and [textureId]
+  /// stays set) until the next picture or [forget].
   Future<void> stop() async {
     await channel.invokeMethod<void>('stop');
-    _textureId = null;
+  }
+
+  /// Drops the last picture if nothing newer came since [stop]. Sets
+  /// [textureId] to the texture to show now, or null when no video runs.
+  Future<void> forget() async {
+    final result =
+        await channel.invokeMethod<Map<Object?, Object?>>('forget');
+    _textureId = (result?['textureId'] as num?)?.toInt();
   }
 }

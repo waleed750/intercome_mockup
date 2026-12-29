@@ -25,7 +25,8 @@
  *
  * Method channel "syncn/video":
  *   start  -> {textureId: int64}   connect, subscribe, return the texture
- *   stop   -> null                  disconnect and drop everything
+ *   stop   -> null                  disconnect; the last picture stays
+ *   forget -> {textureId} or null   drop that picture if nothing newer came
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -68,18 +69,14 @@ struct sv_import {
     EGLImageKHR image;
     GLuint      tex;
     GLenum      target;
+    unsigned    on_loan;    /* frames with Flutter that show this import */
+    bool        retired;    /* out of the cache: free it at the last return */
 };
 
 /* One frame handed to Flutter. Lives until Flutter's destroy callback. */
 struct sv_pushed {
     uint64_t id;
-};
-
-/* An import that was evicted while Flutter might still be sampling it. Freed
- * on the platform thread after a newer frame has been released. */
-struct sv_retired {
     struct sv_import *imp;
-    struct sv_retired *next;
 };
 
 struct sv_plugin {
@@ -101,7 +98,6 @@ struct sv_plugin {
 
     struct texture *texture;
     sv_cache        cache;
-    struct sv_retired *retired;
 
     /* A descriptor that arrived with a partial line. The daemon sends each
      * frame line and its descriptor in one sendmsg, and the kernel delivers
@@ -110,6 +106,7 @@ struct sv_plugin {
      * completes after it. */
     int pending_fd;
 
+    bool     fresh;      /* a picture was pushed since the last stop */
     uint64_t frames_pushed, frames_done, frames_dropped, imports_failed;
     uint32_t width, height;
     bool     warned_full;
@@ -236,35 +233,24 @@ static void free_import(struct sv_import *imp)
     free(imp);
 }
 
-/* Cache eviction hands the import here rather than freeing it: Flutter may be
- * mid-frame on that texture. It is freed once a newer frame comes back. */
+/* Cache eviction hands the import here. Flutter may still be showing it -- after
+ * a stop the last picture stays on screen on purpose -- so it is freed only
+ * when no pushed frame uses it any more. */
 static void retire_import(void *import, void *user)
 {
     (void)user;
-    struct sv_retired *r = calloc(1, sizeof *r);
-    if (!r) {
-        free_import(import);           /* better a stall than a leak */
+    struct sv_import *imp = import;
+    if (!imp)
         return;
-    }
-    r->imp    = import;
-    r->next   = g.retired;
-    g.retired = r;
-}
-
-static void free_retired(void)
-{
-    while (g.retired) {
-        struct sv_retired *r = g.retired;
-        g.retired = r->next;
-        free_import(r->imp);
-        free(r);
-    }
+    imp->retired = true;
+    if (imp->on_loan == 0)
+        free_import(imp);
 }
 
 /* --------------------------------------------------------- frame return --- */
 
 /* Platform thread. Flutter has released the frame; the daemon may reuse the
- * buffer, and anything retired before this frame is now safe to free. */
+ * buffer. */
 static int on_frame_done_task(void *userdata)
 {
     struct sv_pushed *p = userdata;
@@ -274,7 +260,8 @@ static int on_frame_done_task(void *userdata)
     if (sock_send_line(line))
         g.frames_done++;
 
-    free_retired();
+    if (--p->imp->on_loan == 0 && p->imp->retired)
+        free_import(p->imp);
     free(p);
     return 0;
 }
@@ -356,9 +343,11 @@ static void handle_frame(const sv_line *l, int fd)
         g.frames_dropped++;
         return;
     }
-    p->id = l->id;
+    struct sv_import *imp = e->import;
+    p->id  = l->id;
+    p->imp = imp;
+    imp->on_loan++;
 
-    const struct sv_import *imp = e->import;
     const struct texture_frame frame = {
         .gl = {
             .target = imp->target,
@@ -381,6 +370,7 @@ static void handle_frame(const sv_line *l, int fd)
         return;
     }
     g.frames_pushed++;
+    g.fresh = true;
 }
 
 /* ------------------------------------------------------------ the loop --- */
@@ -548,24 +538,6 @@ static void disconnect(void)
         g.pending_fd = -1;
     }
     g.in_len = 0;
-    /*
-     * Free whatever is already sitting in the retired list BEFORE adding
-     * this session's cache to it. Those entries were only ever retired
-     * because a replacement frame had already been imported and handed to
-     * Flutter (see retire_import()'s callers: the geometry-mismatch path in
-     * handle_frame() and the video_reset handler in handle_line()) -- i.e.
-     * Flutter had already moved on to a newer texture by the time each of
-     * those entries got here. Nothing will ever call on_frame_done_task()
-     * for them now (the socket that would have carried frame_done is what
-     * just closed), so the existing "freed once a newer frame comes back"
-     * path (free_retired(), called from on_frame_done_task) would never run
-     * again on this connection, leaking one GL texture + EGL image + DMA-BUF
-     * fd per retirement across every reconnect for the life of the process.
-     * Confirmed on-device 2026-09-22: exactly this leaked flutter-pi's RSS
-     * from ~195MB to 557MB+ within 30 seconds of repeated preview/call churn
-     * on a "syncn_video: daemon socket closed" disconnect.
-     */
-    free_retired();
     /* The daemon reclaims its pool on our disconnect; our imports hold their
      * own references to the memory, so retiring them is safe. */
     sv_cache_clear(&g.cache, retire_import, NULL);
@@ -590,11 +562,31 @@ static int on_start(FlutterPlatformMessageResponseHandle *handle)
         &STDMAP1(STDSTRING("textureId"), STDINT64(texture_get_id(g.texture))));
 }
 
+/* The last picture stays in the texture, to bridge the moment until the next
+ * video starts. Dart calls "forget" a few seconds later. */
 static int on_stop(FlutterPlatformMessageResponseHandle *handle)
 {
     disconnect();
-    free_retired();
+    g.fresh = false;
     return platch_respond_success_std(handle, &STDNULL);
+}
+
+/* If nothing new came since the stop, drop the old picture: it must never look
+ * live. Returns the texture to show now, or null when no video is running. */
+static int on_forget(FlutterPlatformMessageResponseHandle *handle)
+{
+    if (!g.fresh && g.texture) {
+        struct texture *old = g.texture;
+        g.texture = g.sock >= 0 ? texture_new(flutterpi_get_texture_registry(g.flutterpi)) : NULL;
+        if (g.sock >= 0 && !g.texture)
+            g.texture = old;               /* video is running: it needs one */
+        else
+            texture_destroy(old);
+    }
+    if (g.sock < 0 || !g.texture)
+        return platch_respond_success_std(handle, &STDNULL);
+    return platch_respond_success_std(handle,
+        &STDMAP1(STDSTRING("textureId"), STDINT64(texture_get_id(g.texture))));
 }
 
 static int on_receive(char *channel, struct platch_obj *object,
@@ -606,6 +598,8 @@ static int on_receive(char *channel, struct platch_obj *object,
         return on_start(handle);
     if (strcmp(method, "stop") == 0)
         return on_stop(handle);
+    if (strcmp(method, "forget") == 0)
+        return on_forget(handle);
     return platch_respond_not_implemented(handle);
 }
 
@@ -658,7 +652,6 @@ static void syncn_video_deinit(struct flutterpi *flutterpi, void *userdata)
 {
     (void)userdata;
     disconnect();
-    free_retired();
     if (g.texture) {
         texture_destroy(g.texture);
         g.texture = NULL;
