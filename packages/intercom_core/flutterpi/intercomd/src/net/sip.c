@@ -253,8 +253,9 @@ static void picture_out(session *s)
         return;
     if (s->au_key && !s->have_key) {
         s->have_key = true;
-        LOG_INFO("sip: first full picture %llu ms after the answer",
-                 (unsigned long long)(syncn_now_ms() - s->since));
+        LOG_INFO("sip: first full picture %llu ms after %s",
+                 (unsigned long long)(syncn_now_ms() - s->since),
+                 s->state == ST_RINGING ? "the ring" : "the answer");
     }
     s->pictures++;
     link_frame(s, SYNCN_CH_VIDEO, s->au, s->au_len);
@@ -363,8 +364,8 @@ static void digits_tick(syncn_sip *u, session *s, uint64_t now)
 /* Ask for a full picture: at the start until one came, and after a loss. */
 static void picture_tick(session *s, uint64_t now)
 {
-    if (s->state != ST_UP || !s->sdp.video_port || now < s->next_pli)
-        return;
+    if (!s->sdp.video_port || !s->vc_to.sin_port || now < s->next_pli)
+        return;                     /* also while ringing: early picture */
     if (!(s->unpack.lost || (!s->have_key && s->plis < 10)))
         return;
     s->unpack.lost = false;
@@ -412,7 +413,8 @@ static void rtp_in(session *s, int fd, bool video)
         uint32_t ssrc;
         const uint8_t *p;
         size_t len;
-        if (s->state != ST_UP || !syncn_rtp_parse(b, (size_t)n, &pt, &seq, &ssrc, &p, &len))
+        /* While it rings only the picture is taken: nobody listens in yet. */
+        if (!(s->state == ST_UP || (s->state == ST_RINGING && video)) || !syncn_rtp_parse(b, (size_t)n, &pt, &seq, &ssrc, &p, &len))
             continue;
         if (video) {
             if (pt != s->sdp.video_pt) continue;
@@ -647,7 +649,8 @@ static void answer(syncn_sip *u, session *s)
     if (s->state != ST_RINGING)
         return;
     char sdp[1500], out[MSG_CAP];
-    if (!syncn_sdp_build(&s->sdp, u->local_ip, s->a_port, s->v_port, ++s->sdp_version, sdp, sizeof sdp))
+    if (!s->sdp_version) s->sdp_version = 1;
+    if (!syncn_sdp_build(&s->sdp, u->local_ip, s->a_port, s->v_port, s->sdp_version, sdp, sizeof sdp))
         return;
     const size_t n = build_response(u, s->invite, s->tag, 200, "OK", sdp, out, sizeof out);
     if (!n) return;
@@ -778,6 +781,21 @@ static session *find(syncn_sip *u, const char *msg)
     return NULL;
 }
 
+/* Ringing with our media addresses (183): a door that supports early media
+ * sends its picture now, so the visitor is seen before the answer. The answer
+ * repeats the same addresses. */
+static void ask_early_picture(syncn_sip *u, session *s)
+{
+    char sdp[1500], out[MSG_CAP];
+    if (!s->sdp.video_port ||
+        !syncn_sdp_build(&s->sdp, u->local_ip, s->a_port, s->v_port, ++s->sdp_version, sdp, sizeof sdp))
+        return;
+    const size_t n = build_response(u, s->invite, s->tag, 183, "Session Progress", sdp, out, sizeof out);
+    if (!n) return;
+    media_to(s);
+    sip_send(u, out, n);
+}
+
 static void on_invite(syncn_sip *u, const char *msg)
 {
     syncn_sdp sdp;
@@ -842,6 +860,7 @@ static void on_invite(syncn_sip *u, const char *msg)
     }
     respond(u, msg, s->tag, 180, "Ringing");
     link_say(s, "call");
+    ask_early_picture(u, s);
     LOG_INFO("sip: the door calls (sound %s, video %s, keys %s)", sdp.audio_pt == 8 ? "A-law" : "u-law",
              sdp.video_port ? "H.264" : "none", sdp.dtmf_pt >= 0 ? "yes" : "no");
     if (sdp.video_port)
@@ -1091,10 +1110,10 @@ static void session_tick(syncn_sip *u, session *s, uint64_t now)
         return;
     }
     if (s->state == ST_ENDING && now - s->since > 8000) { session_free(s); return; }
+    picture_tick(s, now);
     if (s->state != ST_UP)
         return;
     digits_tick(u, s, now);
-    picture_tick(s, now);
     if (s->unlock_only && s->digits_done && now - s->digits_done > UNLOCK_LINGER_MS) {
         send_bye(u, s);
         return;

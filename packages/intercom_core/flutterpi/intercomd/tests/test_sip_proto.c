@@ -299,10 +299,20 @@ static void call_tests(void)
     int link = incoming(s);
     CHECK(link >= 0);
     CHECK(link_command(link, "call"));
+    /* The picture comes while it still rings; the visitor's sound does not. */
+    CHECK(expect("SIP/2.0 183", 2000));
+    CHECK(syncn_sdp_parse(syncn_sip_body(g_msg), &mine));
+    const int early_audio = mine.audio_port, early_video = mine.video_port;
+    uint8_t hush[172] = { 0x80, 8, 0, 0 };
+    media_to_panel(g_rtp, mine.audio_port, hush, sizeof hush);
+    usleep(50000);
+    video(mine.video_port, 0, 50, true, "\x65\x77", 2);
+    CHECK(link_frame_in(link, b, sizeof b, &n) == SYNCN_CH_VIDEO && n == 6);
     link_send(link, SYNCN_OUT_ANSWER_PLAIN);
     CHECK(expect("SIP/2.0 200", 2000));
     CHECK(syncn_sdp_parse(syncn_sip_body(g_msg), &mine));
     CHECK(mine.audio_pt == 8 && mine.video_pt == 99 && mine.dtmf_pt == 101);
+    CHECK(mine.audio_port == early_audio && mine.video_port == early_video);
     syncn_sip_header(g_msg, "To", 0, to, sizeof to);
     syncn_sip_param(to, "tag", tag, sizeof tag);
     CHECK(tag[0] != '\0');
